@@ -63,7 +63,32 @@ data class ArchivedDeviceProfile(
     /** Vendor/user overrides remain strings so new drivers can add keys compatibly. */
     val userOverrides: Map<String, String> = emptyMap(),
 ) {
-    fun toDeviceProfile(): DeviceProfile {
+    fun toDeviceProfile(): DeviceProfile = toDomain().also { profile ->
+        require(storedFingerprint(profile) == compatibilityFingerprint) {
+            "Compatibility fingerprint does not match archive profile $deviceId"
+        }
+    }
+
+    // Archive checks use the original spelling for each band, including legacy CLEAR_BASS.
+    private fun storedFingerprint(profile: DeviceProfile): String {
+        val rawKinds = features.associate { feature ->
+            FeatureId.valueOf(feature.featureId) to feature.equalizerCurveSpec?.bands?.associate { it.id to it.kind }
+        }
+        return profile.compatibilityFingerprint { feature, band ->
+            rawKinds[feature]?.get(band.id) ?: band.kind.name
+        }
+    }
+
+    internal fun normalized(): ArchivedDeviceProfile {
+        val hasLegacyBass = features.any { feature ->
+            feature.equalizerCurveSpec?.bands.orEmpty().any { it.kind == "CLEAR_BASS" }
+        }
+        if (!hasLegacyBass && compatibilityFingerprint.isNotBlank()) return this
+        val profile = if (compatibilityFingerprint.isBlank()) toDomain() else toDeviceProfile()
+        return from(profile, lastConnectedAtEpochMillis, historicalAddresses, uiResources, userOverrides)
+    }
+
+    private fun toDomain(): DeviceProfile {
         val vendor = VendorId(vendorId)
         val identity = DeviceIdentity(
             id = DeviceId(deviceId),
@@ -88,7 +113,7 @@ data class ArchivedDeviceProfile(
                 source = archived.source,
             )
         }
-        val profile = DeviceProfile(
+        return DeviceProfile(
             identity = identity,
             vendorId = vendor,
             model = model,
@@ -99,10 +124,6 @@ data class ArchivedDeviceProfile(
             features = featureMap,
             compatibilityLevel = CompatibilityLevel.valueOf(compatibilityLevel),
         )
-        require(profile.compatibilityFingerprint() == compatibilityFingerprint) {
-            "Compatibility fingerprint does not match archive profile $deviceId"
-        }
-        return profile
     }
 
     companion object {
@@ -185,7 +206,7 @@ data class ArchivedEqualizerBandSpec(
         maxGain = maxGain,
         step = step,
         centerFrequencyHz = centerFrequencyHz,
-        kind = EqualizerBandKind.valueOf(kind),
+        kind = if (kind == "CLEAR_BASS") EqualizerBandKind.DEDICATED_BASS else EqualizerBandKind.valueOf(kind),
     )
 
     companion object {
@@ -244,12 +265,10 @@ object DeviceProfileArchiveCodec {
         }
         val decoded = json.decodeFromString(LegacyCompatibleArchive.serializer(), value)
         val profiles = decoded.profiles.map { profile ->
-            if (profile.compatibilityFingerprint.isBlank()) {
-                val converted = profile.toUncheckedDeviceProfile()
-                profile.copy(compatibilityFingerprint = converted.compatibilityFingerprint())
-            } else {
-                profile
+            require(sourceVersion == 0 || profile.compatibilityFingerprint.isNotBlank()) {
+                "Missing compatibility fingerprint for ${profile.deviceId}"
             }
+            profile.normalized()
         }
         return ProfileArchiveImport(
             archive = DeviceProfileArchive(
@@ -262,47 +281,6 @@ object DeviceProfileArchiveCodec {
         )
     }
 
-    private fun ArchivedDeviceProfile.toUncheckedDeviceProfile(): DeviceProfile {
-        val repaired = copy(compatibilityFingerprint = "pending")
-        val vendor = VendorId(repaired.vendorId)
-        return DeviceProfile(
-            identity = DeviceIdentity(
-                DeviceId(repaired.deviceId),
-                vendor,
-                repaired.primaryAddress,
-                repaired.historicalAddresses - repaired.primaryAddress,
-                repaired.groupId,
-            ),
-            vendorId = vendor,
-            model = repaired.model,
-            firmware = repaired.firmware,
-            topology = DeviceTopology.valueOf(repaired.topology),
-            transport = TransportKind.valueOf(repaired.transport),
-            protocol = ProtocolDescriptor(
-                repaired.protocolName,
-                repaired.protocolVersion,
-                repaired.commandTable,
-            ),
-            features = repaired.features.associate { archived ->
-                val id = FeatureId.valueOf(archived.featureId)
-                id to FeatureCapability(
-                    featureId = id,
-                    canRead = archived.canRead,
-                    canWrite = archived.canWrite,
-                    evidence = EvidenceLevel.valueOf(archived.evidence),
-                    availableOnTransports = archived.availableOnTransports
-                        .mapTo(linkedSetOf(), TransportKind::valueOf),
-                    requiresReadback = archived.requiresReadback,
-                    allowedValues = archived.allowedValues,
-                    valueLabels = archived.valueLabels,
-                    equalizerCurveSpec = archived.equalizerCurveSpec?.toDomain(),
-                    source = archived.source,
-                )
-            },
-            compatibilityLevel = CompatibilityLevel.valueOf(repaired.compatibilityLevel),
-        )
-    }
-
     @Serializable
     private data class LegacyCompatibleArchive(
         val exportedAtEpochMillis: Long = 0,
@@ -311,7 +289,9 @@ object DeviceProfileArchiveCodec {
 }
 
 /** Stable fingerprint for capability/profile comparisons and archive validation. */
-fun DeviceProfile.compatibilityFingerprint(): String {
+fun DeviceProfile.compatibilityFingerprint(): String = compatibilityFingerprint { _, band -> band.kind.name }
+
+private fun DeviceProfile.compatibilityFingerprint(bandKind: (FeatureId, EqualizerBandSpec) -> String): String {
     val canonical = buildString {
         append(vendorId.value).append('|')
         append(model.orEmpty()).append('|')
@@ -338,7 +318,7 @@ fun DeviceProfile.compatibilityFingerprint(): String {
                     append(',').append(band.maxGain)
                     append(',').append(band.step)
                     append(',').append(band.centerFrequencyHz ?: "")
-                    append(',').append(band.kind.name)
+                    append(',').append(bandKind(id, band))
                 }
             }
         }

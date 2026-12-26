@@ -33,7 +33,7 @@ object SonyV1EqualizerFeature {
      * Connect. Keep the order identical to the SET/GET payload.
      */
     private val soundConnectSixBandLayout = listOf(
-        SonyBandMetadata("CLEAR BASS", kind = EqualizerBandKind.CLEAR_BASS),
+        SonyBandMetadata("CLEAR BASS", kind = EqualizerBandKind.DEDICATED_BASS),
         SonyBandMetadata("400", centerFrequencyHz = 400),
         SonyBandMetadata("1k", centerFrequencyHz = 1_000),
         SonyBandMetadata("2.5k", centerFrequencyHz = 2_500),

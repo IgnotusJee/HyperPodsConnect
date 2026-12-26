@@ -252,19 +252,21 @@ class OppoSession(
         requestId: RequestId?,
     ): OperationResult {
         val id = requestId ?: nextRequestId()
-        if (command is FeatureCommand.RefreshAll) {
-            refresh()
-            return OperationResult(id, OperationPhase.READ_BACK_CONFIRMED)
-        }
-        if (command is FeatureCommand.Refresh) {
-            refresh(setOf(command.featureId))
-            return OperationResult(id, OperationPhase.READ_BACK_CONFIRMED)
-        }
-
         if (!_connection.value.isProtocolReady) {
             return terminalFailure(id, command, FailureReason.NOT_CONNECTED, "session is not ready")
         }
-        val capability = _profile.value?.capability(command.featureId)
+        if (command is FeatureCommand.RefreshAll) {
+            refresh()
+            return OperationResult(id, OperationPhase.REFRESH_COMPLETED)
+        }
+        if (command is FeatureCommand.Refresh) {
+            refresh(setOf(command.featureId))
+            return OperationResult(id, OperationPhase.REFRESH_COMPLETED)
+        }
+
+        val featureId = command.featureId
+            ?: return terminalFailure(id, command, FailureReason.NOT_SUPPORTED, "extension is not supported")
+        val capability = _profile.value?.capability(featureId)
         if (capability?.isWritable != true) {
             val reason = if (capability?.canWrite == false || capability == null) {
                 FailureReason.NOT_SUPPORTED
@@ -296,7 +298,7 @@ class OppoSession(
                     onWritten = { emit(id, command, OperationPhase.TRANSPORT_ACKNOWLEDGED) },
                 )
                 if (response == null) {
-                    abandon(command.featureId)
+                    abandon(featureId)
                     return@withLock terminalFailure(
                         id,
                         command,
@@ -306,8 +308,8 @@ class OppoSession(
                     )
                 }
                 if (!response.isSuccess) {
-                    apply(StateUpdate.WriteAcknowledged(command.featureId, false, clock()))
-                    abandon(command.featureId)
+                    apply(StateUpdate.WriteAcknowledged(featureId, false, clock()))
+                    abandon(featureId)
                     return@withLock terminalFailure(
                         id,
                         command,
@@ -315,7 +317,7 @@ class OppoSession(
                         "device rejected status=${response.status}",
                     )
                 }
-                apply(StateUpdate.WriteAcknowledged(command.featureId, true, clock()))
+                apply(StateUpdate.WriteAcknowledged(featureId, true, clock()))
                 emit(id, command, OperationPhase.DEVICE_ACCEPTED)
             }
 
@@ -326,7 +328,7 @@ class OppoSession(
             }
 
             if (readbacks.isNotEmpty()) {
-                readbackFeature = command.featureId
+                readbackFeature = featureId
                 try {
                     readbacks.forEach { (packet, expectedCommand) ->
                         sendAndAwait(packet, expectedCommand)
@@ -349,7 +351,7 @@ class OppoSession(
                 emit(id, command, phase)
                 OperationResult(id, phase)
             } else {
-                abandon(command.featureId)
+                abandon(featureId)
                 terminalFailure(
                     id,
                     command,
@@ -807,7 +809,7 @@ class OppoSession(
             )
         is FeatureCommand.SetDualDeviceConnection ->
             listOf(OppoDualDeviceFeature.set(command.enabled))
-        is FeatureCommand.Refresh, FeatureCommand.RefreshAll -> null
+        is FeatureCommand.SetExtension, is FeatureCommand.Refresh, FeatureCommand.RefreshAll -> null
     }
 
     private fun readbackPackets(command: FeatureCommand): List<Pair<ByteArray, Int>> = when (command) {
@@ -959,10 +961,11 @@ class OppoSession(
         is FeatureCommand.SetDualDeviceConnection -> _state.value.dualDeviceConnection.let {
             it.pending == null && it.confirmed == command.enabled
         }
-        is FeatureCommand.Refresh, FeatureCommand.RefreshAll -> true
+        is FeatureCommand.SetExtension, is FeatureCommand.Refresh, FeatureCommand.RefreshAll -> false
     }
 
     private fun featureOf(report: DeviceReport): FeatureId? = when (report) {
+        is DeviceReport.Extension -> null
         is DeviceReport.Batteries -> FeatureId.BATTERY
         is DeviceReport.Wearing -> FeatureId.WEAR_DETECTION
         is DeviceReport.NoiseControl -> FeatureId.NOISE_CONTROL

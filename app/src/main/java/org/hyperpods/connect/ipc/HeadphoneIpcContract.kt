@@ -13,6 +13,12 @@ import moe.chenxy.headphones.core.feature.EqualizerBandKind
 import moe.chenxy.headphones.core.feature.EqualizerBandSpec
 import moe.chenxy.headphones.core.feature.EqualizerCurve
 import moe.chenxy.headphones.core.feature.EqualizerCurveSpec
+import moe.chenxy.headphones.core.feature.EvidenceLevel
+import moe.chenxy.headphones.core.feature.ExtensionFeatureCapability
+import moe.chenxy.headphones.core.feature.ExtensionFeatureId
+import moe.chenxy.headphones.core.feature.ExtensionPayloadLimits
+import moe.chenxy.headphones.core.feature.FeatureValue
+import moe.chenxy.headphones.core.feature.ValueSource
 import moe.chenxy.headphones.core.feature.FeatureId
 import moe.chenxy.headphones.core.feature.NoiseControlMode
 import moe.chenxy.headphones.core.feature.normalizedAllowedValues
@@ -56,6 +62,7 @@ object HeadphoneIpcContract {
     const val TYPE_SET_SPATIAL_AUDIO = "set_spatial_audio"
     const val TYPE_SET_SPATIAL_SOUND_SWITCH = "set_spatial_sound_switch"
     const val TYPE_SET_DUAL_DEVICE = "set_dual_device"
+    const val TYPE_SET_EXTENSION = "set_extension"
     const val TYPE_SNAPSHOT = "snapshot"
 
     val eventTargets = listOf(
@@ -171,8 +178,17 @@ data class IpcCommandPayload(
     val value: String? = null,
     val curve: EqualizerCurvePayload? = null,
     val name: String? = null,
+    val extensionId: String? = null,
+    val extensionVersion: Int? = null,
 ) {
     fun toFeatureCommand(): FeatureCommand? = when (type) {
+        HeadphoneIpcContract.TYPE_SET_EXTENSION -> runCatching {
+            FeatureCommand.SetExtension(
+                ExtensionFeatureId(requireNotNull(extensionId)),
+                requireNotNull(extensionVersion),
+                requireNotNull(value),
+            )
+        }.getOrNull()
         HeadphoneIpcContract.TYPE_REFRESH_ALL -> FeatureCommand.RefreshAll
         HeadphoneIpcContract.TYPE_REFRESH_FEATURE ->
             value?.let { runCatching { FeatureId.valueOf(it) }.getOrNull() }
@@ -213,6 +229,12 @@ data class IpcCommandPayload(
 
     companion object {
         fun from(command: FeatureCommand): IpcCommandPayload = when (command) {
+            is FeatureCommand.SetExtension -> IpcCommandPayload(
+                type = HeadphoneIpcContract.TYPE_SET_EXTENSION,
+                value = command.value,
+                extensionId = command.id.value,
+                extensionVersion = command.version,
+            )
             FeatureCommand.RefreshAll ->
                 IpcCommandPayload(HeadphoneIpcContract.TYPE_REFRESH_ALL)
             is FeatureCommand.Refresh ->
@@ -298,6 +320,8 @@ data class HeadphoneSnapshotPayload(
     val equalizerCurve: EqualizerCurveValuePayload? = null,
     val operation: OperationPayload?,
     val emittedAtMillis: Long,
+    val extensions: Map<String, FeatureValuePayload> = emptyMap(),
+    val extensionCapabilities: Map<String, ExtensionCapabilityPayload> = emptyMap(),
 ) {
     companion object {
         fun from(snapshot: HeadphoneSnapshot, hostInstanceId: String): HeadphoneSnapshotPayload {
@@ -417,10 +441,24 @@ data class HeadphoneSnapshotPayload(
                         source = it.source,
                     )
                 }.orEmpty(),
+                extensions = state.extensions.takeIf { mayExposeState }.orEmpty().entries.associate { (id, value) ->
+                    id.value to FeatureValuePayload(
+                        confirmed = value.confirmed,
+                        pending = value.pending,
+                        stale = value.stale,
+                        source = value.source?.name,
+                        updatedAtMillis = value.updatedAtMillis,
+                    )
+                },
+                extensionCapabilities = profile?.extensions?.takeIf { mayExposeState }.orEmpty()
+                    .entries.associate { (id, capability) -> id.value to ExtensionCapabilityPayload.from(capability) },
                 operation = snapshot.lastOperation?.let {
+                    val command = IpcCommandPayload.from(it.command)
                     OperationPayload(
                         requestId = it.requestId.value,
-                        featureId = it.command.featureId.name,
+                        featureId = it.command.featureId?.name,
+                        operationKind = command.type,
+                        extensionId = command.extensionId,
                         phase = it.phase.name,
                         failure = it.failure?.name,
                         detail = it.detail,
@@ -459,7 +497,40 @@ data class FeatureValuePayload(
     val pending: String?,
     val stale: Boolean,
     val source: String?,
-)
+    val updatedAtMillis: Long? = null,
+) {
+    internal fun toExtensionValue() = FeatureValue(
+        confirmed = confirmed,
+        pending = pending,
+        stale = stale,
+        source = source?.let(ValueSource::valueOf),
+        updatedAtMillis = updatedAtMillis,
+    )
+}
+
+@Serializable
+data class ExtensionCapabilityPayload(
+    val version: Int,
+    val canRead: Boolean,
+    val canWrite: Boolean,
+    val evidence: String,
+    val allowedValues: List<String> = emptyList(),
+) {
+    internal fun toDomain(id: ExtensionFeatureId): ExtensionFeatureCapability {
+        require(allowedValues.size <= 32 && allowedValues.distinct().size == allowedValues.size)
+        return ExtensionFeatureCapability(id, version, canRead, canWrite, EvidenceLevel.valueOf(evidence), allowedValues.toSet())
+    }
+
+    companion object {
+        fun from(capability: ExtensionFeatureCapability) = ExtensionCapabilityPayload(
+            version = capability.version,
+            canRead = capability.canRead,
+            canWrite = capability.canWrite,
+            evidence = capability.evidence.name,
+            allowedValues = capability.allowedValues.toList(),
+        )
+    }
+}
 
 @Serializable
 data class EqualizerCurvePayload(
@@ -501,7 +572,7 @@ data class EqualizerBandSpecPayload(
             maxGain = maxGain,
             step = step,
             centerFrequencyHz = centerFrequencyHz,
-            kind = EqualizerBandKind.valueOf(kind),
+            kind = if (kind == "CLEAR_BASS") EqualizerBandKind.DEDICATED_BASS else EqualizerBandKind.valueOf(kind),
         )
     }.getOrNull()
 
@@ -553,11 +624,13 @@ data class CapabilityPayload(
 @Serializable
 data class OperationPayload(
     val requestId: String,
-    val featureId: String,
+    val featureId: String? = null,
     val phase: String,
     val failure: String?,
     val detail: String?,
     val atMillis: Long,
+    val operationKind: String? = null,
+    val extensionId: String? = null,
 )
 
 object HeadphoneIpcCodec {
@@ -566,15 +639,64 @@ object HeadphoneIpcCodec {
         ignoreUnknownKeys = true
     }
 
-    fun encodeCommand(payload: IpcCommandPayload): String =
-        json.encodeToString(IpcCommandPayload.serializer(), payload)
+    fun encodeCommand(payload: IpcCommandPayload): String {
+        payload.validateExtension()
+        return json.encodeToString(IpcCommandPayload.serializer(), payload)
+    }
 
-    fun decodeCommand(value: String): IpcCommandPayload? =
-        runCatching { json.decodeFromString(IpcCommandPayload.serializer(), value) }.getOrNull()
+    fun decodeCommand(value: String): IpcCommandPayload? = runCatching {
+        json.decodeFromString(IpcCommandPayload.serializer(), value).also { it.validateExtension() }
+    }.getOrNull()
 
-    fun encodeSnapshot(payload: HeadphoneSnapshotPayload): String =
-        json.encodeToString(HeadphoneSnapshotPayload.serializer(), payload)
+    fun encodeSnapshot(payload: HeadphoneSnapshotPayload): String {
+        payload.validateExtensionEntryCounts()
+        payload.validateExtensions()
+        return json.encodeToString(HeadphoneSnapshotPayload.serializer(), payload)
+    }
 
-    fun decodeSnapshot(value: String): HeadphoneSnapshotPayload? =
-        runCatching { json.decodeFromString(HeadphoneSnapshotPayload.serializer(), value) }.getOrNull()
+    fun decodeSnapshot(value: String): HeadphoneSnapshotPayload? = runCatching {
+        val payload = json.decodeFromString(HeadphoneSnapshotPayload.serializer(), value)
+        payload.validateExtensionEntryCounts()
+        payload.copy(
+            extensions = payload.extensions.filterValues { entry ->
+                entry.source == null || ValueSource.entries.any { it.name == entry.source }
+            },
+            extensionCapabilities = payload.extensionCapabilities.filterValues { entry ->
+                EvidenceLevel.entries.any { it.name == entry.evidence }
+            },
+        ).also { it.validateExtensions() }
+    }.getOrNull()
+
+    private fun IpcCommandPayload.validateExtension() {
+        if (type == HeadphoneIpcContract.TYPE_SET_EXTENSION) {
+            require(curve == null && name == null && toFeatureCommand() is FeatureCommand.SetExtension)
+        } else {
+            require(extensionId == null && extensionVersion == null)
+        }
+    }
+
+    private fun HeadphoneSnapshotPayload.validateExtensionEntryCounts() {
+        require(extensions.size <= ExtensionPayloadLimits.MAX_ENTRIES)
+        require(extensionCapabilities.size <= ExtensionPayloadLimits.MAX_ENTRIES)
+    }
+
+    private fun HeadphoneSnapshotPayload.validateExtensions() {
+        ExtensionPayloadLimits.validate(
+            capabilities = extensionCapabilities.entries.associate { (key, capability) ->
+                val id = ExtensionFeatureId(key)
+                id to capability.toDomain(id)
+            },
+            values = extensions.entries.associate { (key, value) ->
+                ExtensionFeatureId(key) to value.toExtensionValue()
+            },
+        )
+        operation?.let { op ->
+            if (op.operationKind == HeadphoneIpcContract.TYPE_SET_EXTENSION) {
+                require(op.featureId == null)
+                ExtensionFeatureId(requireNotNull(op.extensionId))
+            } else {
+                require(op.extensionId == null)
+            }
+        }
+    }
 }

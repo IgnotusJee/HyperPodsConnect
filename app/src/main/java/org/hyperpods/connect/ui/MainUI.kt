@@ -63,7 +63,6 @@ import moe.chenxy.headphones.core.feature.EqualizerCurve
 import moe.chenxy.headphones.core.feature.FeatureId
 import moe.chenxy.headphones.core.feature.SpatialAudioMode
 import moe.chenxy.headphones.core.operation.FeatureCommand
-import org.hyperpods.connect.pods.GameModeImplementation
 import moe.chenxy.headphones.core.feature.NoiseControlMode
 import org.hyperpods.connect.pods.WearState
 import org.hyperpods.connect.pods.WearStatus
@@ -170,13 +169,6 @@ fun MainUI(
     val prefs = remember { context.getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE) }
     val appConfig = remember { ConfigManager.refreshFromPrefs(prefs) }
     val autoGameMode = remember { mutableStateOf(prefs.getBoolean("auto_game_mode", false)) }
-    val gameModeImplementation = remember {
-        mutableStateOf(
-            GameModeImplementation.fromPreference(
-                prefs.getString(GameModeImplementation.PREF_KEY, null)
-            )
-        )
-    }
     val notificationClickAction = remember { mutableStateOf(appConfig.notificationClickAction) }
     val moreClickAction = remember { mutableStateOf(appConfig.moreClickAction) }
     val desktopIconHidden = remember { mutableStateOf(isLauncherIconHidden(context)) }
@@ -192,7 +184,6 @@ fun MainUI(
     val adaptiveCapabilityOverride = remember { mutableStateOf(appConfig.adaptiveCapabilityOverride) }
     val spatialAudioCapabilityOverride = remember { mutableStateOf(appConfig.spatialAudioCapabilityOverride) }
     val spatialSoundSwitchCapabilityOverride = remember { mutableStateOf(appConfig.spatialSoundSwitchCapabilityOverride) }
-    val ancImplementationCapabilityOverride = remember { mutableStateOf(appConfig.ancImplementationCapabilityOverride) }
 
     val canShowDetailPage = hookConnected.value
     val showEarphoneDetail = canShowDetailPage && !showDevicePicker
@@ -685,7 +676,7 @@ fun MainUI(
                 displayDualDeviceConnection = displayDualDeviceConnection,
                 onDualDeviceConnectionChange = { setDualDeviceConnection(it) },
                 features = displayFeatures,
-                operation = headphoneUiState.lastOperation,
+                operation = headphoneUiState.lastOperation?.takeIf { it.featureId != null },
                 earphonePrefs = earphonePrefs.value,
                 connectedDeviceAddress = connectedDeviceAddress,
                 connectingDeviceAddress = connectingDeviceAddress,
@@ -738,19 +729,6 @@ fun MainUI(
                     Intent(HeadphoneActionContract.ACTION_AUTO_GAME_MODE_CHANGED).apply {
                         setPackage("com.android.bluetooth")
                         putExtra("enabled", it)
-                        addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-                        context.sendIdentitySharedBroadcast(this)
-                    }
-                },
-                gameModeImplementation = gameModeImplementation,
-                onGameModeImplementationChange = {
-                    gameModeImplementation.value = it
-                    prefs.edit()
-                        .putString(GameModeImplementation.PREF_KEY, it.preferenceValue)
-                        .apply()
-                    Intent(HeadphoneActionContract.ACTION_GAME_MODE_IMPLEMENTATION_CHANGED).apply {
-                        setPackage("com.android.bluetooth")
-                        putExtra(GameModeImplementation.PREF_KEY, it.preferenceValue)
                         addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                         context.sendIdentitySharedBroadcast(this)
                     }
@@ -957,12 +935,6 @@ fun MainUI(
                         onSpatialSoundSwitchCapabilityOverrideChange = {
                             spatialSoundSwitchCapabilityOverride.value = it
                             ConfigManager.updateSpatialSoundSwitchCapabilityOverride(prefs, xposedService, it)
-                            broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
-                        },
-                        ancImplementationCapabilityOverride = ancImplementationCapabilityOverride,
-                        onAncImplementationCapabilityOverrideChange = {
-                            ancImplementationCapabilityOverride.value = it
-                            ConfigManager.updateAncImplementationCapabilityOverride(prefs, xposedService, it)
                             broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
                         },
                     )

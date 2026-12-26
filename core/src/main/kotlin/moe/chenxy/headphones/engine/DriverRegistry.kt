@@ -38,15 +38,17 @@ class DriverRegistry(
     }
 
     @Synchronized
-    fun resolve(candidate: DeviceCandidate): DriverMatch? =
-        providersByVendor.values
-            .mapNotNull { provider ->
-                provider.inspect(candidate)?.let { DriverMatch(provider, it) }
-            }
-            .maxWithOrNull(
-                compareBy<DriverMatch> { it.evidence.confidence.ordinal }
-                    .thenBy { candidate.identity.vendorId == it.provider.vendorId },
-            )
+    fun resolve(candidate: DeviceCandidate): DriverMatch? {
+        val matches = providersByVendor.values.mapNotNull { provider ->
+            val evidence = provider.inspect(candidate)?.takeIf { it.vendorId == provider.vendorId }
+            evidence?.let { DriverMatch(provider, it) }
+        }
+        val strongest = matches.maxOfOrNull { it.evidence.confidence } ?: return null
+        val finalists = matches.filter { it.evidence.confidence == strongest }
+        val explicitVendor = candidate.identity.vendorId
+        return if (explicitVendor == null) finalists.singleOrNull()
+        else finalists.singleOrNull { it.provider.vendorId == explicitVendor }
+    }
 
     @Synchronized
     fun provider(vendorId: VendorId): HeadphoneDriverProvider? = providersByVendor[vendorId]
@@ -58,14 +60,16 @@ class DriverRegistry(
         fun canAutoConnect(match: DriverMatch): Boolean =
             match.evidence.confidence >= DetectionConfidence.TRANSPORT_EVIDENCE
 
+        fun hasValidationRoute(match: DriverMatch, candidate: DeviceCandidate): Boolean =
+            match.evidence.preferredTransports.any { it in candidate.availableTransports }
+
         /**
-         * A protected platform profile-connected event is stronger than a name hint alone: the
-         * device is already bonded and connected by Android. The session must still complete its
-         * read-only protocol handshake before any capability becomes writable.
+         * The platform has already connected a bonded device. A driver's name hint may
+         * qualify for service validation, which must still succeed before exposing state.
          */
         fun canConnectFromProfile(match: DriverMatch, candidate: DeviceCandidate): Boolean =
             candidate.bonded &&
-                candidate.identity.vendorId != null &&
-                candidate.identity.vendorId == match.provider.vendorId
+                (candidate.identity.vendorId == null || candidate.identity.vendorId == match.provider.vendorId) &&
+                hasValidationRoute(match, candidate)
     }
 }

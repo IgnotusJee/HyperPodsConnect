@@ -36,9 +36,6 @@
     <string name="eq_preset_vocal">Vocal</string>
     <string name="eq_preset_bass">Bass</string>
     <string name="eq_preset_dynaudio">Dynaudio Tuned</string>
-    <string name="game_mode_implementation">Game mode implementation</string>
-    <string name="game_mode_implementation_standard">Standard</string>
-    <string name="game_mode_implementation_compatible">Compatible</string>
     <string name="notification_click_action">Notification tap behavior</string>
     <string name="connection_popup">Connection popup</string>
     <string name="connection_popup_summary">Show the module popup once when a headset becomes ready</string>
@@ -144,10 +141,6 @@
     <string name="restart_scope_summary">Select LSPosed scopes to restart.</string>
     <string name="restart_scope_success">Scope restarted</string>
     <string name="restart_scope_failed">Root restart failed</string>
-    <string name="anc_implementation">ANC Compatibility Mode</string>
-    <string name="anc_implementation_summary">Auto follows model detection. Manual switch for ANC behavior compatibility.</string>
-    <string name="anc_implementation_standard">Standard</string>
-    <string name="anc_implementation_compatible">Compatible</string>
     <string name="feature_read_only">Read only</string>
     <string name="compatibility_profiles">Compatibility profiles</string>
     <string name="export_compatibility_profiles">Export profiles</string>

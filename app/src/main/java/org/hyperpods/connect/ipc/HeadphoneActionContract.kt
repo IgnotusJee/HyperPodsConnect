@@ -13,7 +13,6 @@ object HeadphoneActionContract {
     const val ACTION_DISCONNECT_POD_REQUEST = "org.hyperpods.connect.action.disconnect_pod_request"
     const val ACTION_CYCLE_ANC = "org.hyperpods.connect.action.cycle_anc"
     const val ACTION_AUTO_GAME_MODE_CHANGED = "org.hyperpods.connect.action.auto_game_mode_changed"
-    const val ACTION_GAME_MODE_IMPLEMENTATION_CHANGED = "org.hyperpods.connect.action.game_mode_implementation_changed"
     const val ACTION_RFCOMM_LOG_CONNECT = "org.hyperpods.connect.action.rfcomm_log_connect"
     const val ACTION_RFCOMM_LOG_DISCONNECT = "org.hyperpods.connect.action.rfcomm_log_disconnect"
     const val ACTION_RFCOMM_LOG_CLEAR = "org.hyperpods.connect.action.rfcomm_log_clear"

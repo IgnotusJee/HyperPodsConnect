@@ -49,7 +49,7 @@ class EqualizerUiPolicyTest {
             ),
         )
 
-        assertEquals(EqualizerEditorLayout.CLEAR_BASS, model.layout)
+        assertEquals(EqualizerEditorLayout.DEDICATED_BASS, model.layout)
         assertEquals(options.map { it.first }, model.presets.map { it.value })
         assertTrue(model.customPresets.isEmpty())
         assertEquals(setOf("sony:eq:a0", "sony:eq:a1", "sony:eq:a2"), model.editablePresetIds)
@@ -83,7 +83,7 @@ class EqualizerUiPolicyTest {
                 -6,
                 6,
                 kind = if (clearBass) {
-                    moe.chenxy.headphones.core.feature.EqualizerBandKind.CLEAR_BASS
+                    moe.chenxy.headphones.core.feature.EqualizerBandKind.DEDICATED_BASS
                 } else {
                     moe.chenxy.headphones.core.feature.EqualizerBandKind.STANDARD
                 },

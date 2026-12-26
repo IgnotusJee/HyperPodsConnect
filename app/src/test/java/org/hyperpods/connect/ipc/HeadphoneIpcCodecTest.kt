@@ -1,9 +1,10 @@
 package org.hyperpods.connect.ipc
 
+import moe.chenxy.headphones.protocol.sony.session.SonyDriverProvider
+import moe.chenxy.headphones.protocol.oppo.session.OppoDriverProvider
 import moe.chenxy.headphones.core.device.DeviceId
 import moe.chenxy.headphones.core.device.DeviceIdentity
 import moe.chenxy.headphones.core.device.TransportKind
-import moe.chenxy.headphones.core.device.VendorId
 import moe.chenxy.headphones.core.feature.BatteryComponent
 import moe.chenxy.headphones.core.feature.BatteryState
 import moe.chenxy.headphones.core.feature.CompatibilityLevel
@@ -124,7 +125,7 @@ class HeadphoneIpcCodecTest {
     fun `snapshot round trip carries profile state connection and operation`() {
         val identity = DeviceIdentity(
             DeviceId("device:test"),
-            VendorId.OPPO,
+            OppoDriverProvider.VENDOR_ID,
             "11:22:33:44:55:66",
         )
         val capability = FeatureCapability(
@@ -138,7 +139,7 @@ class HeadphoneIpcCodecTest {
         )
         val profile = DeviceProfile(
             identity,
-            VendorId.OPPO,
+            OppoDriverProvider.VENDOR_ID,
             "OPPO Enco Test",
             "1.2.3",
             DeviceTopology.EARBUDS_WITH_CASE,
@@ -201,7 +202,7 @@ class HeadphoneIpcCodecTest {
     fun `IPC normalizes every boolean capability without changing enum values`() {
         val identity = DeviceIdentity(
             DeviceId("device:boolean-contract"),
-            VendorId.OPPO,
+            OppoDriverProvider.VENDOR_ID,
             "11:22:33:44:55:66",
         )
         fun capability(
@@ -228,7 +229,7 @@ class HeadphoneIpcCodecTest {
             ))
         val profile = DeviceProfile(
             identity = identity,
-            vendorId = VendorId.OPPO,
+            vendorId = OppoDriverProvider.VENDOR_ID,
             model = "test",
             firmware = null,
             topology = DeviceTopology.EARBUDS_WITH_CASE,
@@ -265,7 +266,7 @@ class HeadphoneIpcCodecTest {
     fun `snapshot carries structured EQ curve while legacy payload remains readable`() {
         val identity = DeviceIdentity(
             DeviceId("device:sony-eq"),
-            VendorId.SONY,
+            SonyDriverProvider.VENDOR_ID,
             "11:22:33:44:55:66",
         )
         val curve = EqualizerCurve("sony:eq:a2", listOf(0, 1, -1))
@@ -288,7 +289,7 @@ class HeadphoneIpcCodecTest {
         )
         val profile = DeviceProfile(
             identity = identity,
-            vendorId = VendorId.SONY,
+            vendorId = SonyDriverProvider.VENDOR_ID,
             model = "WH-1000XM4",
             firmware = "2.5.1",
             topology = DeviceTopology.HEADBAND,
@@ -330,12 +331,12 @@ class HeadphoneIpcCodecTest {
     fun `detected profile does not expose state before read-only evidence`() {
         val identity = DeviceIdentity(
             DeviceId("device:sony"),
-            VendorId.SONY,
+            SonyDriverProvider.VENDOR_ID,
             "11:22:33:44:55:66",
         )
         val profile = DeviceProfile(
             identity,
-            VendorId.SONY,
+            SonyDriverProvider.VENDOR_ID,
             "WH-1000XM4",
             "unverified",
             DeviceTopology.HEADBAND,

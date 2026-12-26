@@ -47,7 +47,6 @@ jobs:
         run: |
           ./gradlew \
             :core:test \
-            :engine:test \
             :protocol:oppo:test \
             :protocol:sony:test \
             :transport:android:testDebugUnitTest \

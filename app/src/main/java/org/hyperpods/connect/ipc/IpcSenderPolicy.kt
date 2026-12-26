@@ -27,7 +27,6 @@ object IpcSenderPolicy {
         HeadphoneActionContract.ACTION_DISCONNECT_POD_REQUEST,
         HeadphoneActionContract.ACTION_HEADPHONE_UI_CLOSED,
         HeadphoneActionContract.ACTION_AUTO_GAME_MODE_CHANGED,
-        HeadphoneActionContract.ACTION_GAME_MODE_IMPLEMENTATION_CHANGED,
         HeadphoneActionContract.ACTION_CONFIG_CHANGED,
         HeadphoneActionContract.ACTION_RFCOMM_LOG_CONNECT,
         HeadphoneActionContract.ACTION_RFCOMM_LOG_DISCONNECT,

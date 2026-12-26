@@ -91,7 +91,6 @@ configurations.configureEach {
 
 dependencies {
     implementation(project(":core"))
-    implementation(project(":engine"))
     implementation(project(":protocol:oppo"))
     implementation(project(":protocol:sony"))
     implementation(project(":transport:android"))

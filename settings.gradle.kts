@@ -26,7 +26,6 @@ plugins {
 rootProject.name = "HyperPodsConnect"
 include(":app")
 include(":core")
-include(":engine")
 include(":protocol:oppo")
 include(":protocol:sony")
 include(":transport:android")

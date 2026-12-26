@@ -1,8 +1,8 @@
 package moe.chenxy.headphones.protocol.sony.profile
 
+import moe.chenxy.headphones.protocol.sony.session.SonyDriverProvider
 import moe.chenxy.headphones.core.device.DeviceCandidate
 import moe.chenxy.headphones.core.device.TransportKind
-import moe.chenxy.headphones.core.device.VendorId
 import moe.chenxy.headphones.core.feature.BatteryComponent
 import moe.chenxy.headphones.core.feature.BOOLEAN_ALLOWED_VALUES
 import moe.chenxy.headphones.core.feature.CompatibilityLevel
@@ -42,8 +42,8 @@ object SonyProfile {
         transportKind: TransportKind,
         transportLabel: String,
     ): DeviceProfile = DeviceProfile(
-        identity = candidate.identity.copy(vendorId = VendorId.SONY),
-        vendorId = VendorId.SONY,
+        identity = candidate.identity.copy(vendorId = SonyDriverProvider.VENDOR_ID),
+        vendorId = SonyDriverProvider.VENDOR_ID,
         model = candidate.displayName,
         firmware = null,
         topology = DeviceTopology.UNKNOWN,

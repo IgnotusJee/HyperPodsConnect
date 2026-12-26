@@ -2,6 +2,7 @@ package moe.chenxy.headphones.engine
 
 import moe.chenxy.headphones.core.device.DeviceId
 import moe.chenxy.headphones.core.feature.DeviceProfile
+import moe.chenxy.headphones.core.feature.ExtensionPayloadLimits
 import moe.chenxy.headphones.core.feature.HeadphoneState
 import moe.chenxy.headphones.core.operation.OperationEvent
 import moe.chenxy.headphones.core.session.SessionState
@@ -21,4 +22,8 @@ data class HeadphoneSnapshot(
     val state: HeadphoneState = HeadphoneState(),
     val lastOperation: OperationEvent? = null,
     val emittedAtMillis: Long,
-)
+) {
+    init {
+        ExtensionPayloadLimits.validate(profile?.extensions.orEmpty(), state.extensions)
+    }
+}

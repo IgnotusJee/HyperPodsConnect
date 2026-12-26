@@ -17,6 +17,8 @@ import moe.chenxy.headphones.core.feature.ProtocolDescriptor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DeviceProfileArchiveTest {
@@ -67,7 +69,7 @@ class DeviceProfileArchiveTest {
     }
 
     @Test
-    fun `schema v1 round trip preserves structured equalizer capability`() {
+    fun `legacy equalizer fingerprint is verified before migration and re-export`() {
         val curveSpec = EqualizerCurveSpec(
             bands = listOf(
                 EqualizerBandSpec(
@@ -82,7 +84,7 @@ class DeviceProfileArchiveTest {
                     displayName = "Clear Bass",
                     minGain = -10,
                     maxGain = 10,
-                    kind = EqualizerBandKind.CLEAR_BASS,
+                    kind = EqualizerBandKind.DEDICATED_BASS,
                 ),
             ),
             writableSlotIds = setOf("sony:eq:custom-1", "sony:eq:custom-2"),
@@ -106,11 +108,25 @@ class DeviceProfileArchiveTest {
             ),
         )
 
-        val decoded = DeviceProfileArchiveCodec.decode(encoded)
-            .archive.profiles.single().toDeviceProfile()
-
-        assertEquals(curveSpec, decoded.features[FeatureId.EQUALIZER]?.equalizerCurveSpec)
-        assertEquals(source.compatibilityLevel, decoded.compatibilityLevel)
+        // Fingerprint produced by the pre-migration v1 canonicalization.
+        val legacyFingerprint = "4a8177645b5aa235cfeba79e00ad38bd08a9b97c650642a8c1cbd69a64174551"
+        val legacyJson = encoded
+            .replace("DEDICATED_BASS", "CLEAR_BASS")
+            .replace(source.compatibilityFingerprint(), legacyFingerprint)
+        val imported = DeviceProfileArchiveCodec.decode(legacyJson).archive
+        val normalized = imported.profiles.single()
+        assertEquals(curveSpec, normalized.toDeviceProfile().features[FeatureId.EQUALIZER]?.equalizerCurveSpec)
+        assertEquals(source.compatibilityFingerprint(), normalized.compatibilityFingerprint)
+        assertNotEquals(legacyFingerprint, normalized.compatibilityFingerprint)
+        val reexport = DeviceProfileArchiveCodec.encode(imported)
+        assertTrue(reexport.contains("DEDICATED_BASS"))
+        assertEquals(source, DeviceProfileArchiveCodec.decode(reexport).archive.profiles.single().toDeviceProfile())
+        assertThrows(IllegalArgumentException::class.java) {
+            DeviceProfileArchiveCodec.decode(legacyJson.replace(legacyFingerprint, "0".repeat(64)))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            DeviceProfileArchiveCodec.decode(legacyJson.replace(legacyFingerprint, source.compatibilityFingerprint()))
+        }
     }
 
     @Test(expected = IllegalArgumentException::class)
@@ -123,10 +139,10 @@ class DeviceProfileArchiveTest {
     private fun profile() = DeviceProfile(
         identity = DeviceIdentity(
             DeviceId("device:test"),
-            VendorId.SONY,
+            VendorId("sony"),
             "11:22:33:44:55:66",
         ),
-        vendorId = VendorId.SONY,
+        vendorId = VendorId("sony"),
         model = "LinkBuds S",
         firmware = "4.2.1",
         topology = DeviceTopology.EARBUDS_WITH_CASE,

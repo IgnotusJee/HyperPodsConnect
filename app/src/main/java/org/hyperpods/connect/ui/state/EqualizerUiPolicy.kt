@@ -2,7 +2,7 @@ package org.hyperpods.connect.ui.state
 
 internal enum class EqualizerEditorLayout {
     CUSTOM_SECTIONS,
-    CLEAR_BASS,
+    DEDICATED_BASS,
     GENERIC,
 }
 
@@ -28,12 +28,12 @@ internal fun buildEqualizerUiModel(
     val writableSlots = curveState?.spec?.writableSlotIds.orEmpty()
     val optionIds = feature.options.mapTo(linkedSetOf(), UiFeatureOption::value)
     val creationSlot = (writableSlots - optionIds).singleOrNull()
-    val hasClearBass = curveState?.spec?.bands?.any {
-        it.kind == moe.chenxy.headphones.core.feature.EqualizerBandKind.CLEAR_BASS
+    val hasDedicatedBass = curveState?.spec?.bands?.any {
+        it.kind == moe.chenxy.headphones.core.feature.EqualizerBandKind.DEDICATED_BASS
     } == true
     val layout = when {
         creationSlot != null -> EqualizerEditorLayout.CUSTOM_SECTIONS
-        hasClearBass -> EqualizerEditorLayout.CLEAR_BASS
+        hasDedicatedBass -> EqualizerEditorLayout.DEDICATED_BASS
         else -> EqualizerEditorLayout.GENERIC
     }
     val customOptions = if (layout == EqualizerEditorLayout.CUSTOM_SECTIONS) {

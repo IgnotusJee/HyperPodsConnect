@@ -28,6 +28,7 @@ import moe.chenxy.headphones.core.operation.FeatureCommand
 import moe.chenxy.headphones.core.operation.OperationEvent
 import moe.chenxy.headphones.core.session.DisconnectCause
 import moe.chenxy.headphones.core.session.SessionState
+import moe.chenxy.headphones.engine.ConnectionRequest
 import moe.chenxy.headphones.engine.HeadphoneSnapshot
 import moe.chenxy.headphones.engine.SessionTarget
 import org.hyperpods.connect.BuildConfig
@@ -78,8 +79,7 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
     private val rawHexSessionGate = RawHexSessionGate(BuildConfig.ALLOW_RAW_PROTOCOL_CONSOLE)
 
     private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private data class Selection(val device: BluetoothDevice, val profileGroupId: Int?)
-    private val pendingSelections = mutableMapOf<DeviceId, Selection>()
+    private val pendingSelection = PendingHeadphoneSelection()
     private var readyGeneration = -1L
     private val connectedPopupCoordinator = ConnectedPopupCoordinator()
     private val presentationController = HeadphonePresentationController(this)
@@ -98,7 +98,6 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
             }
             HeadphoneActionContract.ACTION_AUTO_GAME_MODE_CHANGED ->
                 autoGameModeEnabled = intent.getBooleanExtra("enabled", autoGameModeEnabled)
-            HeadphoneActionContract.ACTION_GAME_MODE_IMPLEMENTATION_CHANGED -> Unit
             HeadphoneActionContract.ACTION_CYCLE_ANC -> ownedSnapshot(intent)?.let(::cycleAnc)
             HeadphoneActionContract.ACTION_CONFIG_CHANGED -> {
                 ConfigManager.refreshFromPrefs(mPrefs)
@@ -172,16 +171,8 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
     ) {
         mPrefs = prefs
         autoGameModeEnabled = mPrefs.getBoolean("auto_game_mode", false)
-        ConfigManager.refreshFromPrefs(mPrefs)
-        if (
-            automatic &&
-            !BluetoothProcessRuntimeHost.canAutoConnect(context, device)
-        ) return
-        if (
-            profileConnected &&
-            !BluetoothProcessRuntimeHost.canConnectFromProfile(context, device)
-        ) return
         if (profileConnected && isCurrentProfileDevice(device, profileGroupId)) {
+            if (!BluetoothProcessRuntimeHost.canConnectFromProfile(prefs, device)) return
             if (!isCurrentDevice(device)) {
                 // A previous build may have published a focus notification for another
                 // member address. The group session owns only the selected member now.
@@ -197,7 +188,6 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
             context.registerReceiver(broadcastReceiver, IntentFilter().apply {
                 addAction(HeadphoneActionContract.ACTION_HEADPHONE_UI_CLOSED)
                 addAction(HeadphoneActionContract.ACTION_AUTO_GAME_MODE_CHANGED)
-                addAction(HeadphoneActionContract.ACTION_GAME_MODE_IMPLEMENTATION_CHANGED)
                 addAction(HeadphoneActionContract.ACTION_CYCLE_ANC)
                 addAction(HeadphoneActionContract.ACTION_CONFIG_CHANGED)
                 addAction(HeadphoneActionContract.ACTION_RFCOMM_LOG_CONNECT)
@@ -208,15 +198,14 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
             receiverRegistered = true
         }
 
-        val id = DeviceId.fromAddress(device.address)
-        val selection = Selection(device, profileGroupId)
-        pendingSelections[id] = selection
+        val request = when {
+            profileConnected -> ConnectionRequest.PROFILE_CONNECTED
+            automatic -> ConnectionRequest.AUTOMATIC
+            else -> ConnectionRequest.EXPLICIT
+        }
         lifecycleScope.launch {
-            val generation = BluetoothProcessRuntimeHost.connectDevice(context, device, automatic)
-            if (pendingSelections[id] === selection &&
-                (generation == null || BluetoothProcessRuntimeHost.snapshot.value?.generationId != generation)
-            ) {
-                pendingSelections.remove(id)
+            pendingSelection.connect(device, profileGroupId) { onAdmission ->
+                BluetoothProcessRuntimeHost.connectDevice(context, device, prefs, request, onAdmission)
             }
         }
     }
@@ -228,7 +217,7 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
         ) return
         val failure = snapshot.connection as? SessionState.Failed
         if (failure?.category == moe.chenxy.headphones.core.session.FailureCategory.UNSUPPORTED_DEVICE) return
-        pendingSelections.remove(snapshot.deviceId)?.let { selection ->
+        pendingSelection.take(snapshot.deviceId)?.let { selection ->
             if (!::mDevice.isInitialized || !mDevice.address.equals(selection.device.address, ignoreCase = true)) {
                 if (::mDevice.isInitialized) mContext?.let { cancelPodsNotificationByMiuiBt(it, mDevice) }
                 presentationController.reset()
@@ -319,7 +308,7 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
 
     fun disconnectedPod(context: Context, device: BluetoothDevice) {
         val id = DeviceId.fromAddress(device.address)
-        pendingSelections.remove(id)
+        pendingSelection.take(id)
         if (BluetoothProcessRuntimeHost.snapshot.value?.deviceId != id) {
             cancelPodsNotificationByMiuiBt(context, device)
             return
@@ -354,7 +343,7 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
         device: BluetoothDevice,
         profileGroupId: Int? = null,
     ) {
-        if (isCurrentDevice(device) || DeviceId.fromAddress(device.address) in pendingSelections) {
+        if (isCurrentDevice(device) || pendingSelection.matches(DeviceId.fromAddress(device.address))) {
             disconnectedPod(context, device)
         } else if (isCurrentProfileDevice(device, profileGroupId)) {
             // The LE Audio group can report each member separately. Keep the active group

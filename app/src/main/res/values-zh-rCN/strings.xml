@@ -37,9 +37,6 @@
     <string name="eq_preset_vocal">纯享人声</string>
     <string name="eq_preset_bass">澎湃低音</string>
     <string name="eq_preset_dynaudio">丹拿特调</string>
-    <string name="game_mode_implementation">游戏模式实现方式</string>
-    <string name="game_mode_implementation_standard">标准</string>
-    <string name="game_mode_implementation_compatible">兼容</string>
     <string name="notification_click_action">点击通知时行为</string>
     <string name="connection_popup">连接弹窗</string>
     <string name="connection_popup_summary">耳机就绪时显示一次模块弹窗</string>
@@ -145,10 +142,6 @@
     <string name="restart_scope_summary">选择要重启的 LSPosed 作用域。</string>
     <string name="restart_scope_success">作用域已重启</string>
     <string name="restart_scope_failed">Root 重启失败</string>
-    <string name="anc_implementation">ANC 兼容模式</string>
-    <string name="anc_implementation_summary">自动时跟随型号检测；部分老耳机降噪/关闭指令相反，可手动切换。</string>
-    <string name="anc_implementation_standard">标准</string>
-    <string name="anc_implementation_compatible">兼容</string>
     <string name="feature_read_only">只读</string>
     <string name="compatibility_profiles">兼容档案</string>
     <string name="export_compatibility_profiles">导出档案</string>

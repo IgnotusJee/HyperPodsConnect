@@ -1,5 +1,7 @@
 package org.hyperpods.connect.pods
 
+import moe.chenxy.headphones.protocol.oppo.compatibility.OppoLowLatencyStrategy
+
 /**
  * OPPO earphone RFCOMM protocol packet definitions.
  *
@@ -287,10 +289,10 @@ object Enums {
         cmd = Cmd.SET_GAME_MODE, payload = byteArrayOf(GameModeFeature.LOW_LATENCY.toByte(), 0x00)
     )
 
-    fun gameModePackets(enabled: Boolean, implementation: GameModeImplementation): List<ByteArray> {
+    fun gameModePackets(enabled: Boolean, implementation: OppoLowLatencyStrategy): List<ByteArray> {
         return when (implementation) {
-            GameModeImplementation.STANDARD -> listOf(if (enabled) GAME_MODE_ON else GAME_MODE_OFF)
-            GameModeImplementation.COMPATIBLE -> if (enabled) {
+            OppoLowLatencyStrategy.MAIN_SWITCH -> listOf(if (enabled) GAME_MODE_ON else GAME_MODE_OFF)
+            OppoLowLatencyStrategy.MAIN_AND_LOW_LATENCY_SWITCH -> if (enabled) {
                 listOf(GAME_MODE_ON, GAME_LOW_LATENCY_ON)
             } else {
                 listOf(GAME_LOW_LATENCY_OFF, GAME_MODE_OFF)
@@ -679,15 +681,15 @@ object GameModeParser {
         val lowLatencyEnabled: Boolean?,
         val dualDeviceConnectionEnabled: Boolean? = null
     ) {
-        fun enabledFor(implementation: GameModeImplementation): Boolean? {
+        fun enabledFor(implementation: OppoLowLatencyStrategy): Boolean? {
             return when (implementation) {
-                GameModeImplementation.STANDARD -> mainEnabled
-                GameModeImplementation.COMPATIBLE -> lowLatencyEnabled ?: mainEnabled
+                OppoLowLatencyStrategy.MAIN_SWITCH -> mainEnabled
+                OppoLowLatencyStrategy.MAIN_AND_LOW_LATENCY_SWITCH -> lowLatencyEnabled ?: mainEnabled
             }
         }
     }
 
-    fun parse(data: ByteArray, implementation: GameModeImplementation = GameModeImplementation.STANDARD): Boolean? {
+    fun parse(data: ByteArray, implementation: OppoLowLatencyStrategy = OppoLowLatencyStrategy.MAIN_SWITCH): Boolean? {
         return parseStatus(data)?.enabledFor(implementation)
     }
 

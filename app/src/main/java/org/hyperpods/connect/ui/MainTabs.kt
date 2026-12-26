@@ -32,7 +32,6 @@ import io.github.libxposed.service.XposedService
 import org.hyperpods.connect.R
 import org.hyperpods.connect.config.EarphonePref
 import org.hyperpods.connect.config.PodImageResource
-import org.hyperpods.connect.pods.GameModeImplementation
 import moe.chenxy.headphones.core.feature.NoiseControlMode
 import moe.chenxy.headphones.core.feature.SpatialAudioMode
 import org.hyperpods.connect.ui.state.UiFeatureState
@@ -124,8 +123,6 @@ internal fun MainTabsScaffold(
     onAppLanguageChange: (Int) -> Unit,
     autoGameMode: MutableState<Boolean>,
     onAutoGameModeChange: (Boolean) -> Unit,
-    gameModeImplementation: MutableState<GameModeImplementation>,
-    onGameModeImplementationChange: (GameModeImplementation) -> Unit,
     notificationClickAction: MutableState<Int>,
     onNotificationClickActionChange: (Int) -> Unit,
     moreClickAction: MutableState<Int>,
@@ -281,8 +278,6 @@ internal fun MainTabsScaffold(
                         onAppLanguageChange = onAppLanguageChange,
                         autoGameMode = autoGameMode,
                         onAutoGameModeChange = onAutoGameModeChange,
-                        gameModeImplementation = gameModeImplementation,
-                        onGameModeImplementationChange = onGameModeImplementationChange,
                         notificationClickAction = notificationClickAction,
                         onNotificationClickActionChange = onNotificationClickActionChange,
                         moreClickAction = moreClickAction,
@@ -504,8 +499,6 @@ private fun SettingsTabPage(
     onAppLanguageChange: (Int) -> Unit,
     autoGameMode: MutableState<Boolean>,
     onAutoGameModeChange: (Boolean) -> Unit,
-    gameModeImplementation: MutableState<GameModeImplementation>,
-    onGameModeImplementationChange: (GameModeImplementation) -> Unit,
     notificationClickAction: MutableState<Int>,
     onNotificationClickActionChange: (Int) -> Unit,
     moreClickAction: MutableState<Int>,
@@ -551,8 +544,6 @@ private fun SettingsTabPage(
             onAppLanguageChange = onAppLanguageChange,
             autoGameMode = autoGameMode,
             onAutoGameModeChange = onAutoGameModeChange,
-            gameModeImplementation = gameModeImplementation,
-            onGameModeImplementationChange = onGameModeImplementationChange,
             notificationClickAction = notificationClickAction,
             onNotificationClickActionChange = onNotificationClickActionChange,
             moreClickAction = moreClickAction,

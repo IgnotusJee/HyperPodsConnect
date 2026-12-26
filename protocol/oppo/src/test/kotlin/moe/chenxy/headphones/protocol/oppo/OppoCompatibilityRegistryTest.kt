@@ -5,7 +5,6 @@ import moe.chenxy.headphones.core.device.DeviceId
 import moe.chenxy.headphones.core.device.DeviceIdentity
 import moe.chenxy.headphones.core.device.DetectionConfidence
 import moe.chenxy.headphones.core.device.TransportKind
-import moe.chenxy.headphones.core.device.VendorId
 import moe.chenxy.headphones.core.feature.EvidenceLevel
 import moe.chenxy.headphones.core.feature.CompatibilityLevel
 import moe.chenxy.headphones.core.feature.FeatureId
@@ -132,7 +131,7 @@ class OppoCompatibilityRegistryTest {
         return DeviceCandidate(
             identity = DeviceIdentity(
                 DeviceId.fromAddress(address),
-                VendorId.OPPO,
+                OppoDriverProvider.VENDOR_ID,
                 address,
             ),
             displayName = name,

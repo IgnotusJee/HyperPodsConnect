@@ -35,6 +35,16 @@ class Phase6ArchitectureTest {
     }
 
     @Test
+    fun `shared device screens contain no OPPO ANC encoding controls`() {
+        for (file in listOf("MainUI.kt", "MainTabs.kt", "pages/DeviceCapabilitiesPage.kt")) {
+            val sharedUi = checkNotNull(source("src/main/java/org/hyperpods/connect/ui/$file"))
+            for (token in listOf("ancImplementation", "anc_implementation", "OppoAncEncoding")) {
+                assertFalse("$file exposes $token", sharedUi.contains(token, ignoreCase = true))
+            }
+        }
+    }
+
+    @Test
     fun `detail page is capability driven and exposes operation truth`() {
         val detail = source("src/main/java/org/hyperpods/connect/ui/pages/PodDetailPage.kt")
         assumeTrue(detail != null)
@@ -111,7 +121,6 @@ class Phase6ArchitectureTest {
                 "ACTION_DISCONNECT_POD_REQUEST",
                 "ACTION_CYCLE_ANC",
                 "ACTION_AUTO_GAME_MODE_CHANGED",
-                "ACTION_GAME_MODE_IMPLEMENTATION_CHANGED",
                 "ACTION_RFCOMM_LOG_CONNECT",
                 "ACTION_RFCOMM_LOG_DISCONNECT",
                 "ACTION_RFCOMM_LOG_CLEAR",

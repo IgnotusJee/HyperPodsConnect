@@ -33,11 +33,6 @@ value class VendorId(val value: String) {
     init {
         require(value.isNotBlank()) { "VendorId must not be blank" }
     }
-
-    companion object {
-        val OPPO = VendorId("oppo")
-        val SONY = VendorId("sony")
-    }
 }
 
 /**

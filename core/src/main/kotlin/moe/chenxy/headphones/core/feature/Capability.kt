@@ -121,6 +121,9 @@ enum class CompatibilityLevel {
 val CompatibilityLevel.canExposeState: Boolean
     get() = this != CompatibilityLevel.DETECTED
 
+val CompatibilityLevel.canControl: Boolean
+    get() = this == CompatibilityLevel.CONTROLLED || this == CompatibilityLevel.STABLE
+
 data class ProtocolDescriptor(
     val name: String,
     val version: String? = null,
@@ -137,7 +140,12 @@ data class DeviceProfile(
     val protocol: ProtocolDescriptor,
     val features: Map<FeatureId, FeatureCapability>,
     val compatibilityLevel: CompatibilityLevel,
+    val extensions: Map<ExtensionFeatureId, ExtensionFeatureCapability> = emptyMap(),
 ) {
+    init {
+        ExtensionPayloadLimits.validate(capabilities = extensions)
+    }
+
     fun capability(featureId: FeatureId): FeatureCapability? = features[featureId]
 
     fun canWrite(featureId: FeatureId): Boolean = features[featureId]?.isWritable == true

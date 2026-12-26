@@ -8,6 +8,7 @@ import moe.chenxy.headphones.core.device.VendorId
 import moe.chenxy.headphones.core.feature.DeviceProfile
 import moe.chenxy.headphones.core.feature.FeatureId
 import moe.chenxy.headphones.core.feature.HeadphoneState
+import moe.chenxy.headphones.core.operation.FailureReason
 import moe.chenxy.headphones.core.operation.FeatureCommand
 import moe.chenxy.headphones.core.operation.OperationEvent
 import moe.chenxy.headphones.core.operation.OperationResult
@@ -45,6 +46,10 @@ interface HeadphoneSession {
     suspend fun connect()
 
     suspend fun refresh(featureIds: Set<FeatureId> = emptySet())
+
+    /** Pure driver-specific validation. Sessions recheck live capabilities when executing a write. */
+    fun validateExtensionWrite(command: FeatureCommand.SetExtension): FailureReason? =
+        FailureReason.NOT_SUPPORTED
 
     suspend fun execute(command: FeatureCommand, requestId: RequestId? = null): OperationResult
 

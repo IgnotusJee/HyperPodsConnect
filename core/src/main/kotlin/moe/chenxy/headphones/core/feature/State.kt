@@ -26,7 +26,7 @@ enum class NoiseControlMode {
 /** A preset as the domain sees it: an opaque id plus something to show a user. */
 data class EqualizerPreset(val id: String, val displayName: String? = null)
 
-enum class EqualizerBandKind { STANDARD, CLEAR_BASS }
+enum class EqualizerBandKind { STANDARD, DEDICATED_BASS }
 
 /** One presentation-safe band exposed by a device capability. */
 data class EqualizerBandSpec(
@@ -173,8 +173,12 @@ data class HeadphoneState(
     val firmware: String? = null,
     /** Opaque driver-reported color identifier used by artwork providers. */
     val deviceColorId: String? = null,
-    val vendorStates: Map<String, String> = emptyMap(),
+    val extensions: Map<ExtensionFeatureId, FeatureValue<String>> = emptyMap(),
 ) {
+    init {
+        ExtensionPayloadLimits.validate(values = extensions)
+    }
+
     /** Marks every value stale on disconnect without discarding what we knew. */
     fun markAllStale(): HeadphoneState = copy(
         noiseControl = noiseControl.markStale(),
@@ -186,5 +190,6 @@ data class HeadphoneState(
         spatialAudio = spatialAudio.markStale(),
         spatialSoundSwitch = spatialSoundSwitch.markStale(),
         dualDeviceConnection = dualDeviceConnection.markStale(),
+        extensions = extensions.mapValues { (_, value) -> value.rollbackPending().markStale() },
     )
 }

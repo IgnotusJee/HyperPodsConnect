@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -118,6 +119,8 @@ class SonySession(
     override val profile: StateFlow<DeviceProfile?> = _profile.asStateFlow()
     private val _state = MutableStateFlow(HeadphoneState())
     override val state: StateFlow<HeadphoneState> = _state.asStateFlow()
+    private val _diagnostics = MutableStateFlow<Map<String, String>>(emptyMap())
+    internal val diagnostics: StateFlow<Map<String, String>> = _diagnostics.asStateFlow()
     private val _operations = MutableSharedFlow<OperationEvent>(extraBufferCapacity = 32)
     override val operations: Flow<OperationEvent> = _operations.asSharedFlow()
     private val _events = MutableSharedFlow<SonySessionEvent>(extraBufferCapacity = 64)
@@ -259,19 +262,19 @@ class SonySession(
         applyReport(DeviceReport.Firmware(firmware), ValueSource.QUERY_RESPONSE)
         _state.value = _state.value.copy(
             deviceColorId = seriesAndColor?.let { "0x%02X".format(it.colorCode) },
-            vendorStates = buildMap {
-                put("sony.transport", route.kind.name)
-                put("sony.protocol.generation", protocol.generation.name)
-                put("sony.protocol.fingerprint", protocol.rawFingerprint)
-                put("sony.capability.fingerprint", capability.fingerprint)
-                put("sony.support.fingerprint", support.fingerprint)
-                put("sony.support.count", support.functions.size.toString())
-                seriesAndColor?.let {
-                    put("sony.model.series", "0x%02X".format(it.seriesCode))
-                    put("sony.model.color", "0x%02X".format(it.colorCode))
-                }
-            },
         )
+        _diagnostics.value = buildMap {
+            put("sony.transport", route.kind.name)
+            put("sony.protocol.generation", protocol.generation.name)
+            put("sony.protocol.fingerprint", protocol.rawFingerprint)
+            put("sony.capability.fingerprint", capability.fingerprint)
+            put("sony.support.fingerprint", support.fingerprint)
+            put("sony.support.count", support.functions.size.toString())
+            seriesAndColor?.let {
+                put("sony.model.series", "0x%02X".format(it.seriesCode))
+                put("sony.model.color", "0x%02X".format(it.colorCode))
+            }
+        }
         transition(SessionEvent.CapabilitiesLoaded)
 
         var batteryObserved = false
@@ -526,14 +529,6 @@ class SonySession(
         requestId: RequestId?,
     ): OperationResult {
         val id = requestId ?: RequestId("sony-${requestCounter.incrementAndGet()}")
-        if (command is FeatureCommand.RefreshAll) {
-            refresh()
-            return OperationResult(id, OperationPhase.READ_BACK_CONFIRMED)
-        }
-        if (command is FeatureCommand.Refresh) {
-            refresh(setOf(command.featureId))
-            return OperationResult(id, OperationPhase.READ_BACK_CONFIRMED)
-        }
         if (!_connection.value.isProtocolReady) {
             return terminalFailure(
                 id,
@@ -542,7 +537,17 @@ class SonySession(
                 "Sony session is not ready",
             )
         }
-        val capability = _profile.value?.capability(command.featureId)
+        if (command is FeatureCommand.RefreshAll) {
+            refresh()
+            return OperationResult(id, OperationPhase.REFRESH_COMPLETED)
+        }
+        if (command is FeatureCommand.Refresh) {
+            refresh(setOf(command.featureId))
+            return OperationResult(id, OperationPhase.REFRESH_COMPLETED)
+        }
+        val featureId = command.featureId
+            ?: return terminalFailure(id, command, FailureReason.NOT_SUPPORTED, "extension is not supported")
+        val capability = _profile.value?.capability(featureId)
         if (capability?.isWritable != true) {
             val reason = if (capability == null || !capability.canWrite) {
                 FailureReason.NOT_SUPPORTED
@@ -908,9 +913,7 @@ class SonySession(
         channel: String,
     ) {
         applyReport(report, source)
-        _state.value = _state.value.copy(
-            vendorStates = _state.value.vendorStates + ("sony.wearing.transport" to channel),
-        )
+        _diagnostics.update { it + ("sony.wearing.transport" to channel) }
     }
 
     private fun applyNoiseControlState(state: SonyNoiseControlState, source: ValueSource) {

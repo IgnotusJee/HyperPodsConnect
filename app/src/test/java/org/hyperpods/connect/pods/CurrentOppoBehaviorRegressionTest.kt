@@ -1,5 +1,6 @@
 package org.hyperpods.connect.pods
 
+import moe.chenxy.headphones.protocol.oppo.compatibility.OppoLowLatencyStrategy
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -55,10 +56,10 @@ class CurrentOppoBehaviorRegressionTest {
             Enums.QUERY_STATUS,
         )
 
-        val compatibleOn = Enums.gameModePackets(true, GameModeImplementation.COMPATIBLE)
+        val compatibleOn = Enums.gameModePackets(true, OppoLowLatencyStrategy.MAIN_AND_LOW_LATENCY_SWITCH)
         assertArrayEquals(Enums.GAME_MODE_ON, compatibleOn[0])
         assertArrayEquals(Enums.GAME_LOW_LATENCY_ON, compatibleOn[1])
-        val compatibleOff = Enums.gameModePackets(false, GameModeImplementation.COMPATIBLE)
+        val compatibleOff = Enums.gameModePackets(false, OppoLowLatencyStrategy.MAIN_AND_LOW_LATENCY_SWITCH)
         assertArrayEquals(Enums.GAME_LOW_LATENCY_OFF, compatibleOff[0])
         assertArrayEquals(Enums.GAME_MODE_OFF, compatibleOff[1])
     }

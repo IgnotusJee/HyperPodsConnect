@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -26,9 +27,16 @@ import moe.chenxy.headphones.core.driver.HeadphoneDriverProvider
 import moe.chenxy.headphones.core.driver.HeadphoneSession
 import moe.chenxy.headphones.core.feature.BatteryComponent
 import moe.chenxy.headphones.core.feature.BatteryState
+import moe.chenxy.headphones.core.feature.CompatibilityLevel
 import moe.chenxy.headphones.core.feature.DeviceProfile
+import moe.chenxy.headphones.core.feature.DeviceTopology
+import moe.chenxy.headphones.core.feature.EvidenceLevel
+import moe.chenxy.headphones.core.feature.ExtensionFeatureCapability
+import moe.chenxy.headphones.core.feature.ExtensionFeatureId
 import moe.chenxy.headphones.core.feature.FeatureId
+import moe.chenxy.headphones.core.feature.FeatureValue
 import moe.chenxy.headphones.core.feature.HeadphoneState
+import moe.chenxy.headphones.core.feature.ProtocolDescriptor
 import moe.chenxy.headphones.core.operation.FailureReason
 import moe.chenxy.headphones.core.operation.FeatureCommand
 import moe.chenxy.headphones.core.operation.OperationEvent
@@ -41,15 +49,154 @@ import moe.chenxy.headphones.core.session.SessionState
 import moe.chenxy.headphones.core.transport.ByteTransport
 import moe.chenxy.headphones.core.transport.TransportFactory
 import moe.chenxy.headphones.core.transport.TransportSpec
+import moe.chenxy.headphones.core.transport.TransportState
+import moe.chenxy.headphones.core.transport.TransportWriteResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HeadphoneSessionManagerTest {
+    @Test
+    fun `verified extension writes require a control capable profile`() = runTest {
+        val provider = FakeProvider()
+        val manager = manager(provider)
+        val candidate = candidate("11:22:33:44:55:66")
+        val generation = checkNotNull(manager.connect(candidate, unusedFactory))
+        val session = provider.sessions.single()
+        val writes = mutableListOf<String>()
+        session.extensionTransport = object : ByteTransport {
+            override val kind = TransportKind.CLASSIC_SPP
+            override val state = MutableStateFlow<TransportState>(TransportState.Open)
+            override val incoming = emptyFlow<ByteArray>()
+            override val maxWriteSize = MutableStateFlow(256)
+            override suspend fun open() = Unit
+            override suspend fun close(cause: DisconnectCause) = Unit
+            override suspend fun write(bytes: ByteArray): TransportWriteResult {
+                writes += bytes.decodeToString()
+                return TransportWriteResult.Written
+            }
+        }
+        val id = ExtensionFeatureId("oppo:tuning")
+        val profile = extensionProfile(candidate, setOf(id))
+        val command = FeatureCommand.SetExtension(id, 1, "high")
+        val target = SessionTarget(candidate.identity.id, generation)
+
+        for (level in listOf(CompatibilityLevel.READ_ONLY, CompatibilityLevel.DETECTED)) {
+            session.emitProfile(profile.copy(compatibilityLevel = level))
+            runCurrent()
+            assertEquals(FailureReason.NOT_WRITABLE, manager.execute(target, command).failure)
+            assertEquals(0, session.executeCount)
+            assertTrue(writes.isEmpty())
+        }
+
+        session.emitProfile(profile)
+        runCurrent()
+        assertEquals(OperationPhase.READ_BACK_CONFIRMED, manager.execute(target, command).phase)
+        assertEquals(1, session.executeCount)
+        assertEquals(listOf("high"), writes)
+    }
+
+    @Test
+    fun `new profile prunes stale state ids when their combined count overflows`() = runTest {
+        val provider = FakeProvider()
+        val manager = manager(provider)
+        val candidate = candidate("11:22:33:44:55:66")
+        manager.connect(candidate, unusedFactory)
+        val session = provider.sessions.single()
+        val shared = ExtensionFeatureId("oppo:shared")
+        val old = ExtensionFeatureId("oppo:old")
+        val largeProfile = extensionProfile(candidate, (1..31).map { ExtensionFeatureId("oppo:new-$it") }.toSet() + shared)
+        val previous = HeadphoneState(
+            batteries = mapOf(BatteryComponent.SINGLE to BatteryState(65, false)),
+            extensions = mapOf(shared to FeatureValue(confirmed = "low"), old to FeatureValue(confirmed = "old")),
+        )
+        session.emitProfile(extensionProfile(candidate, setOf(shared, old)))
+        session.emitState(previous)
+        runCurrent()
+        val before = checkNotNull(manager.snapshot.value)
+        assertEquals(previous, before.state)
+        assertThrows(IllegalArgumentException::class.java) { before.copy(profile = largeProfile) }
+
+        session.emitProfile(largeProfile)
+        runCurrent()
+        val bounded = checkNotNull(manager.snapshot.value)
+        assertEquals(largeProfile, bounded.profile)
+        assertEquals(previous.copy(extensions = previous.extensions - old), bounded.state)
+
+        val next = HeadphoneState(
+            batteries = mapOf(BatteryComponent.SINGLE to BatteryState(75, true)),
+            extensions = mapOf(shared to FeatureValue(confirmed = "high")),
+        )
+        session.emitState(next)
+        runCurrent()
+        assertEquals(next, manager.snapshot.value?.state)
+    }
+
+    @Test
+    fun `new state prunes overflowing values and later valid profile and state still publish`() = runTest {
+        val provider = FakeProvider()
+        val manager = manager(provider)
+        val candidate = candidate("11:22:33:44:55:66")
+        manager.connect(candidate, unusedFactory)
+        val session = provider.sessions.single()
+        val large = ExtensionFeatureId("oppo:large")
+        val small = ExtensionFeatureId("oppo:small")
+        val largeProfile = extensionProfile(candidate, setOf(large, small)).let { profile ->
+            val allowed = (1..31).map { it.toString().padEnd(256, 'a') }.toSet()
+            profile.copy(extensions = profile.extensions.mapValues { (_, capability) ->
+                capability.copy(allowedValues = allowed)
+            })
+        }
+        session.emitProfile(largeProfile)
+        runCurrent()
+
+        val fullValue = "a".repeat(256)
+        val oversizedPair = HeadphoneState(
+            batteries = mapOf(BatteryComponent.SINGLE to BatteryState(55, false)),
+            extensions = mapOf(
+                large to FeatureValue(confirmed = fullValue, pending = fullValue),
+                small to FeatureValue(confirmed = "ok"),
+            ),
+        )
+        val before = checkNotNull(manager.snapshot.value)
+        assertThrows(IllegalArgumentException::class.java) { before.copy(state = oversizedPair) }
+        session.emitState(oversizedPair)
+        runCurrent()
+        val bounded = checkNotNull(manager.snapshot.value)
+        assertEquals(largeProfile, bounded.profile)
+        assertEquals(oversizedPair.copy(extensions = oversizedPair.extensions - large), bounded.state)
+
+        val nextProfile = extensionProfile(candidate, setOf(large, small))
+        session.emitProfile(nextProfile)
+        runCurrent()
+        assertEquals(nextProfile, manager.snapshot.value?.profile)
+        assertEquals(oversizedPair, manager.snapshot.value?.state)
+        val next = HeadphoneState(
+            batteries = mapOf(BatteryComponent.SINGLE to BatteryState(60, true)),
+            extensions = mapOf(large to FeatureValue(confirmed = "updated")),
+        )
+        session.emitState(next)
+        runCurrent()
+        assertEquals(next, manager.snapshot.value?.state)
+    }
+
+    private fun extensionProfile(candidate: DeviceCandidate, ids: Set<ExtensionFeatureId>) = DeviceProfile(
+        identity = candidate.identity,
+        vendorId = checkNotNull(candidate.identity.vendorId),
+        model = candidate.displayName,
+        firmware = null,
+        topology = DeviceTopology.HEADBAND,
+        transport = TransportKind.CLASSIC_SPP,
+        protocol = ProtocolDescriptor("test"),
+        features = emptyMap(),
+        compatibilityLevel = CompatibilityLevel.CONTROLLED,
+        extensions = ids.associateWith { ExtensionFeatureCapability(it, 1, true, true, EvidenceLevel.VERIFIED) },
+    )
 
     @Test
     fun `automatic connect rejects name hint without mutating session state`() = runTest {
@@ -590,10 +737,41 @@ class HeadphoneSessionManagerTest {
             clock = clock,
         )
 
+    @Test
+    fun `ambiguous explicit and automatic candidates leave the current owner intact`() = runTest {
+        val first = FakeProvider()
+        val other = object : HeadphoneDriverProvider by FakeProvider() {
+            override val vendorId = VendorId("other")
+            override fun inspect(candidate: DeviceCandidate): DetectionEvidence? =
+                if (candidate.displayName == "Ambiguous") {
+                    DetectionEvidence(vendorId, DetectionConfidence.TRANSPORT_EVIDENCE, listOf("test"), listOf(TransportKind.CLASSIC_SPP))
+                } else {
+                    null
+                }
+        }
+        val manager = HeadphoneSessionManager(
+            DriverRegistry(listOf(first, other)), backgroundScope,
+            reconnectPolicy = ReconnectPolicy(maxAttempts = 0),
+        )
+        val owner = candidate("11:22:33:44:55:66")
+        assertEquals(1L, manager.connect(owner, unusedFactory))
+        val current = manager.snapshot.value
+        val otherDevice = candidate("22:33:44:55:66:77")
+        val ambiguous = otherDevice.copy(
+            identity = otherDevice.identity.copy(vendorId = null),
+            displayName = "Ambiguous",
+        )
+        assertNull(manager.connect(ambiguous, unusedFactory))
+        assertNull(manager.autoConnect(ambiguous, unusedFactory))
+        assertNull(manager.connectFromProfile(ambiguous, unusedFactory))
+        assertEquals(current, manager.snapshot.value)
+        assertEquals(1, first.sessions.size)
+    }
+
     private fun candidate(address: String) = DeviceCandidate(
         identity = DeviceIdentity(
             DeviceId.fromAddress(address),
-            VendorId.OPPO,
+            VendorId("oppo"),
             address,
         ),
         displayName = "OPPO Enco Test",
@@ -620,7 +798,7 @@ private class FakeProvider(
     private val openGate: CompletableDeferred<Unit>? = null,
     private val closeGate: CompletableDeferred<Unit>? = null,
 ) : HeadphoneDriverProvider {
-    override val vendorId: VendorId = VendorId.OPPO
+    override val vendorId: VendorId = VendorId("oppo")
     val sessions = mutableListOf<FakeSession>()
 
     override fun inspect(candidate: DeviceCandidate) = if (candidate.displayName == "Unsupported") null else DetectionEvidence(
@@ -664,6 +842,7 @@ private class FakeSession(
     var lastExecuteRequestId: RequestId? = null
     var executeStarted: CompletableDeferred<Unit>? = null
     var executeGate: CompletableDeferred<Unit>? = null
+    var extensionTransport: ByteTransport? = null
     var nextExecutePhase = OperationPhase.READ_BACK_CONFIRMED
     var nextExecuteFailure: moe.chenxy.headphones.core.operation.FailureReason? = null
 
@@ -692,8 +871,12 @@ private class FakeSession(
         }
     }
 
+    override fun validateExtensionWrite(command: FeatureCommand.SetExtension): FailureReason? =
+        if (extensionTransport == null) FailureReason.NOT_SUPPORTED else null
+
     override suspend fun execute(command: FeatureCommand, requestId: RequestId?): OperationResult {
         executeCount++
+        if (command is FeatureCommand.SetExtension) extensionTransport?.write(command.value.encodeToByteArray())
         val id = requestId ?: RequestId("fake")
         lastExecuteRequestId = id
         executeStarted?.complete(Unit)
@@ -728,6 +911,10 @@ private class FakeSession(
 
     fun emitState(value: HeadphoneState) {
         _state.value = value
+    }
+
+    fun emitProfile(value: DeviceProfile) {
+        _profile.value = value
     }
 
     fun emitOperation(requestId: String) {

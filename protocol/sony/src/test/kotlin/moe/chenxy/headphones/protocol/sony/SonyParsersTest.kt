@@ -215,7 +215,7 @@ class SonyParsersTest {
         )
         assertEquals(
             listOf(
-                EqualizerBandKind.CLEAR_BASS,
+                EqualizerBandKind.DEDICATED_BASS,
                 EqualizerBandKind.STANDARD,
                 EqualizerBandKind.STANDARD,
                 EqualizerBandKind.STANDARD,

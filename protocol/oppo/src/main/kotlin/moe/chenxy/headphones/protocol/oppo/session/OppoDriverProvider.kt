@@ -13,7 +13,7 @@ import moe.chenxy.headphones.protocol.oppo.compatibility.OppoCompatibilityOverri
 class OppoDriverProvider(
     private val overrides: OppoCompatibilityOverrides = OppoCompatibilityOverrides(),
 ) : HeadphoneDriverProvider {
-    override val vendorId: VendorId = VendorId.OPPO
+    override val vendorId: VendorId = VENDOR_ID
 
     override fun inspect(candidate: DeviceCandidate): DetectionEvidence? {
         val uuidMatch = candidate.advertisedUuids.any {
@@ -39,4 +39,8 @@ class OppoDriverProvider(
 
     override suspend fun createSession(context: DriverSessionContext): HeadphoneSession =
         OppoSession(context, overrides)
+
+    companion object {
+        val VENDOR_ID = VendorId("oppo")
+    }
 }

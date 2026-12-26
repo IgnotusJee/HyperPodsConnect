@@ -1,8 +1,8 @@
 package moe.chenxy.headphones.protocol.oppo.compatibility
 
+import moe.chenxy.headphones.protocol.oppo.session.OppoDriverProvider
 import moe.chenxy.headphones.core.device.DeviceCandidate
 import moe.chenxy.headphones.core.device.TransportKind
-import moe.chenxy.headphones.core.device.VendorId
 import moe.chenxy.headphones.core.feature.CompatibilityLevel
 import moe.chenxy.headphones.core.feature.BOOLEAN_ALLOWED_VALUES
 import moe.chenxy.headphones.core.feature.DeviceProfile
@@ -201,7 +201,7 @@ object OppoCompatibilityRegistry {
         }
         return DeviceProfile(
             identity = candidate.identity,
-            vendorId = VendorId.OPPO,
+            vendorId = OppoDriverProvider.VENDOR_ID,
             model = candidate.displayName,
             firmware = null,
             topology = DeviceTopology.EARBUDS_WITH_CASE,

@@ -102,8 +102,6 @@ object ConfigManager {
 
     fun spatialSoundSwitchCapabilityOverride(): Int = current().spatialSoundSwitchCapabilityOverride.normalizedCapabilityOverride()
 
-    fun ancImplementationCapabilityOverride(): Int = current().ancImplementationCapabilityOverride.normalizedCapabilityOverride()
-
     fun updateHyperOsPresentationTypeId(prefs: SharedPreferences, hyperOsPresentationTypeId: String) {
         val config = current().copy(hyperOsPresentationTypeId = hyperOsPresentationTypeId.normalizedHyperOsPresentationTypeId())
         save(prefs, config)
@@ -155,11 +153,6 @@ object ConfigManager {
 
     fun updateSpatialSoundSwitchCapabilityOverride(prefs: SharedPreferences, service: XposedService?, override: Int) {
         val config = current().copy(spatialSoundSwitchCapabilityOverride = override.normalizedCapabilityOverride())
-        save(prefs, service, config)
-    }
-
-    fun updateAncImplementationCapabilityOverride(prefs: SharedPreferences, service: XposedService?, override: Int) {
-        val config = current().copy(ancImplementationCapabilityOverride = override.normalizedCapabilityOverride())
         save(prefs, service, config)
     }
 

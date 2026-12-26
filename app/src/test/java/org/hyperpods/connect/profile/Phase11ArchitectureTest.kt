@@ -42,15 +42,14 @@ class Phase11ArchitectureTest {
     }
 
     @Test
-    fun `vendor modules cannot become dependencies of core engine or transport`() {
+    fun `vendor modules cannot become dependencies of core or transport`() {
         val moduleBuilds = listOf(
             "core/build.gradle.kts",
-            "engine/build.gradle.kts",
             "transport/android/build.gradle.kts",
         ).mapNotNull { relative ->
             listOf(File(relative), File("../$relative")).firstOrNull(File::isFile)
         }
-        assumeTrue(moduleBuilds.size == 3)
+        assertTrue("Both shared module build files must exist", moduleBuilds.size == 2)
 
         moduleBuilds.forEach { build ->
             val source = build.readText()

@@ -1,11 +1,14 @@
 package org.hyperpods.connect
 
 import android.app.Application
+import android.content.Context
 import android.util.Log
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
 import java.util.concurrent.CopyOnWriteArraySet
+import org.hyperpods.connect.config.ConfigManager
 import org.hyperpods.connect.ipc.HeadphoneSnapshotReceiver
+import org.hyperpods.connect.runtime.bluetoothprocess.driver.DefaultDriverCatalog
 
 class HyperPodsConnectApp : Application(), XposedServiceHelper.OnServiceListener {
     override fun onCreate() {
@@ -16,6 +19,12 @@ class HyperPodsConnectApp : Application(), XposedServiceHelper.OnServiceListener
 
     override fun onServiceBind(service: XposedService) {
         Log.d(TAG, "LSPosed service bound api=${service.apiVersion} framework=${service.frameworkName}/${service.frameworkVersionCode}")
+        runCatching {
+            val prefs = getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE)
+            DefaultDriverCatalog.migrateLegacyOverrides(prefs) {
+                service.getRemotePreferences(ConfigManager.PREFS_NAME)
+            }
+        }.onFailure { Log.w(TAG, "Unable to migrate driver preferences", it) }
         xposedService = service
         notifyListeners(service)
     }

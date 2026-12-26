@@ -118,7 +118,7 @@ class Phase5ArchitectureTest {
 
         assertTrue(dispatcher!!.contains("connectPodAutomatically(context, device, prefs)"))
         assertFalse(dispatcher.contains("if (!isCurrentSupportedHeadset(device)) return@post"))
-        assertTrue(adapter!!.contains("BluetoothProcessRuntimeHost.canAutoConnect"))
+        assertTrue(adapter!!.contains("ConnectionRequest.AUTOMATIC"))
     }
 
     @Test
@@ -211,8 +211,8 @@ class Phase5ArchitectureTest {
         assertTrue(adapter!!.contains("isCurrentProfileDevice(device, profileGroupId)"))
         assertTrue(adapter.contains("ignore duplicate connected profile member"))
         assertFalse(adapter.contains("if (!profileConnected) delay(500)"))
-        assertTrue(adapter.contains("BluetoothProcessRuntimeHost.connectDevice(context, device, automatic)"))
-        assertTrue(runtime!!.contains("DriverRegistry.canConnectFromProfile(it, candidate)"))
+        assertTrue(adapter.contains("BluetoothProcessRuntimeHost.connectDevice(context, device, prefs, request, onAdmission)"))
+        assertTrue(runtime!!.contains("DriverRegistry.canConnectFromProfile(match, candidate)"))
     }
 
     @Test

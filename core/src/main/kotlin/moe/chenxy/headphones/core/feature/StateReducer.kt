@@ -37,6 +37,11 @@ sealed interface StateUpdate {
         override val atMillis: Long,
     ) : StateUpdate
 
+    data class ExtensionPendingAbandoned(
+        val id: ExtensionFeatureId,
+        override val atMillis: Long,
+    ) : StateUpdate
+
     data class Disconnected(override val atMillis: Long) : StateUpdate
 }
 
@@ -62,6 +67,11 @@ sealed interface DeviceReport {
     data class SpatialSoundSwitch(val enabled: Boolean) : DeviceReport
     data class DualDeviceConnection(val enabled: Boolean) : DeviceReport
     data class Firmware(val version: String) : DeviceReport
+    data class Extension(val id: ExtensionFeatureId, val value: String) : DeviceReport {
+        init {
+            ExtensionPayloadLimits.valueBytes(value)
+        }
+    }
 }
 
 /**
@@ -82,6 +92,9 @@ object HeadphoneStateReducer {
         is StateUpdate.WriteAcknowledged -> state
         is StateUpdate.DeviceReported -> applyReport(state, update)
         is StateUpdate.PendingAbandoned -> rollback(state, update.featureId)
+        is StateUpdate.ExtensionPendingAbandoned -> state.extensions[update.id]?.let { value ->
+            state.copy(extensions = state.extensions + (update.id to value.rollbackPending()))
+        } ?: state
         is StateUpdate.Disconnected -> state.markAllStale()
     }
 
@@ -131,6 +144,11 @@ object HeadphoneStateReducer {
 
             is FeatureCommand.SetDualDeviceConnection ->
                 state.copy(dualDeviceConnection = state.dualDeviceConnection.withPending(command.enabled, update.atMillis))
+
+            is FeatureCommand.SetExtension -> {
+                val value = state.extensions[command.id] ?: FeatureValue.empty()
+                state.copy(extensions = state.extensions + (command.id to value.withPending(command.value, update.atMillis)))
+            }
 
             is FeatureCommand.Refresh, FeatureCommand.RefreshAll -> state
         }
@@ -190,6 +208,11 @@ object HeadphoneStateReducer {
                 state.copy(dualDeviceConnection = state.dualDeviceConnection.withConfirmed(report.enabled, source, at))
 
             is DeviceReport.Firmware -> state.copy(firmware = report.version)
+            is DeviceReport.Extension -> {
+                require(source != ValueSource.LOCAL_PENDING) { "Extension confirmation requires a device report" }
+                val value = state.extensions[report.id] ?: FeatureValue.empty()
+                state.copy(extensions = state.extensions + (report.id to value.withConfirmed(report.value, source, at)))
+            }
         }
     }
 

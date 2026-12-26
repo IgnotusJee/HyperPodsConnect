@@ -11,7 +11,7 @@ import moe.chenxy.headphones.core.driver.HeadphoneSession
 import moe.chenxy.headphones.protocol.sony.profile.SonyProfile
 
 class SonyDriverProvider : HeadphoneDriverProvider {
-    override val vendorId: VendorId = VendorId.SONY
+    override val vendorId: VendorId = VENDOR_ID
 
     override fun inspect(candidate: DeviceCandidate): DetectionEvidence? {
         val route = SonySession.resolveTransport(candidate)
@@ -39,4 +39,8 @@ class SonyDriverProvider : HeadphoneDriverProvider {
 
     override suspend fun createSession(context: DriverSessionContext): HeadphoneSession =
         SonySession(context)
+
+    companion object {
+        val VENDOR_ID = VendorId("sony")
+    }
 }

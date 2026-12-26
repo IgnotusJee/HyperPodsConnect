@@ -17,12 +17,16 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import moe.chenxy.headphones.core.device.DeviceCandidate
+import moe.chenxy.headphones.core.device.VendorId
 import moe.chenxy.headphones.core.driver.DriverSessionContext
 import moe.chenxy.headphones.core.driver.HeadphoneSession
+import moe.chenxy.headphones.core.feature.ExtensionPayloadLimits
 import moe.chenxy.headphones.core.feature.FeatureId
+import moe.chenxy.headphones.core.feature.canControl
 import moe.chenxy.headphones.core.operation.FailureReason
 import moe.chenxy.headphones.core.operation.FeatureCommand
 import moe.chenxy.headphones.core.operation.OperationEvent
@@ -33,6 +37,8 @@ import moe.chenxy.headphones.core.session.DisconnectCause
 import moe.chenxy.headphones.core.session.FailureCategory
 import moe.chenxy.headphones.core.session.SessionState
 import moe.chenxy.headphones.core.transport.TransportFactory
+
+enum class ConnectionRequest { EXPLICIT, AUTOMATIC, PROFILE_CONNECTED }
 
 /** Owns one reserved or active control session, including its retries and commands. */
 class HeadphoneSessionManager(
@@ -56,15 +62,18 @@ class HeadphoneSessionManager(
     private var closing: Job? = null
 
     override suspend fun connect(candidate: DeviceCandidate, transportFactory: TransportFactory): Long? =
-        connectInternal(candidate, transportFactory, automatic = false)
+        connect(candidate, ConnectionRequest.EXPLICIT) { transportFactory }
 
     suspend fun autoConnect(candidate: DeviceCandidate, transportFactory: TransportFactory): Long? =
-        connectInternal(candidate, transportFactory, automatic = true)
+        connect(candidate, ConnectionRequest.AUTOMATIC) { transportFactory }
 
-    private suspend fun connectInternal(
+    suspend fun connectFromProfile(candidate: DeviceCandidate, transportFactory: TransportFactory): Long? =
+        connect(candidate, ConnectionRequest.PROFILE_CONNECTED) { transportFactory }
+
+    suspend fun connect(
         candidate: DeviceCandidate,
-        transportFactory: TransportFactory,
-        automatic: Boolean,
+        request: ConnectionRequest,
+        transportFactory: (VendorId) -> TransportFactory,
     ): Long? {
         // Inspection can block. Track its position without disturbing the current
         // owner until a supported selection is known.
@@ -73,7 +82,14 @@ class HeadphoneSessionManager(
             ++selectionCounter
         }
         val match = try {
-            driverRegistry.resolve(candidate)?.takeIf { !automatic || DriverRegistry.canAutoConnect(it) }
+            driverRegistry.resolve(candidate)?.takeIf {
+                when (request) {
+                    ConnectionRequest.EXPLICIT -> DriverRegistry.hasValidationRoute(it, candidate)
+                    ConnectionRequest.AUTOMATIC -> DriverRegistry.canAutoConnect(it) &&
+                        DriverRegistry.hasValidationRoute(it, candidate)
+                    ConnectionRequest.PROFILE_CONNECTED -> DriverRegistry.canConnectFromProfile(it, candidate)
+                }
+            }
         } finally {
             synchronized(lock) { resolving-- }
         }
@@ -82,7 +98,9 @@ class HeadphoneSessionManager(
             val current = active
             val deviceId = candidate.identity.id
             if (match == null) {
-                if (!automatic && current == null && resolving == 0 && closing?.isCompleted != false) {
+                if (request == ConnectionRequest.EXPLICIT && current == null &&
+                    resolving == 0 && closing?.isCompleted != false
+                ) {
                     val generation = ++generationCounter
                     _snapshot.value = HeadphoneSnapshot(
                         deviceId = deviceId,
@@ -98,12 +116,15 @@ class HeadphoneSessionManager(
             }
             lastSelection = selection
             if (current != null && current.deviceId == deviceId &&
+                current.match.provider.vendorId == match.provider.vendorId &&
                 current.session?.connection?.value !is SessionState.Failed &&
                 _snapshot.value?.connection !is SessionState.Failed
             ) {
                 return current.generation
             }
-            reserve(candidate, transportFactory, match, attempt = 0)
+            val vendor = match.provider.vendorId
+            val boundCandidate = candidate.copy(identity = candidate.identity.copy(vendorId = vendor))
+            reserve(boundCandidate, transportFactory(vendor), match, attempt = 0)
         }
         owner.opening.join()
         return owner.generation
@@ -167,7 +188,7 @@ class HeadphoneSessionManager(
     }
 
     override suspend fun refresh(target: SessionTarget, featureIds: Set<FeatureId>) {
-        val (owner, work) = admit(target) { it.refresh(featureIds) } ?: return
+        val (owner, work) = admit(target) { _, session -> session.refresh(featureIds) } ?: return
         try {
             work.await()
         } catch (error: CancellationException) {
@@ -184,7 +205,24 @@ class HeadphoneSessionManager(
         requestId: RequestId?,
     ): OperationResult {
         val id = requestId ?: RequestId("engine-${UUID.randomUUID()}")
-        val (owner, work) = admit(target) { it.execute(command, id) }
+        val (owner, work) = admit(target) { owner, session ->
+            when (command) {
+                FeatureCommand.RefreshAll -> {
+                    session.refresh()
+                    OperationResult(id, OperationPhase.REFRESH_COMPLETED)
+                }
+                is FeatureCommand.Refresh -> {
+                    session.refresh(setOf(command.featureId))
+                    OperationResult(id, OperationPhase.REFRESH_COMPLETED)
+                }
+                is FeatureCommand.SetExtension -> {
+                    val failure = extensionWriteFailure(owner.match.provider.vendorId, session, command)
+                    if (failure == null) session.execute(command, id)
+                    else OperationResult.failed(id, failure)
+                }
+                else -> session.execute(command, id)
+            }
+        }
             ?: return OperationResult.failed(id, synchronized(lock) {
                 val current = _snapshot.value
                 if (current != null &&
@@ -204,9 +242,26 @@ class HeadphoneSessionManager(
         }
     }
 
+    private fun extensionWriteFailure(
+        vendor: VendorId,
+        session: HeadphoneSession,
+        command: FeatureCommand.SetExtension,
+    ): FailureReason? {
+        val profile = session.profile.value
+        if (command.id.namespace != vendor.value || profile?.vendorId != vendor) return FailureReason.NOT_SUPPORTED
+        if (!profile.compatibilityLevel.canControl) return FailureReason.NOT_WRITABLE
+        val capability = profile.extensions[command.id] ?: return FailureReason.NOT_SUPPORTED
+        if (capability.id != command.id || capability.version != command.version) return FailureReason.NOT_SUPPORTED
+        if (!capability.isWritable) return FailureReason.NOT_WRITABLE
+        if (capability.allowedValues.isNotEmpty() && command.value !in capability.allowedValues) {
+            return FailureReason.VALUE_OUT_OF_RANGE
+        }
+        return session.validateExtensionWrite(command)
+    }
+
     private fun <T> admit(
         target: SessionTarget,
-        operation: suspend (HeadphoneSession) -> T,
+        operation: suspend (Owner, HeadphoneSession) -> T,
     ): Pair<Owner, Deferred<T>>? = synchronized(lock) {
         val owner = active ?: return null
         val session = owner.session ?: return null
@@ -216,7 +271,7 @@ class HeadphoneSessionManager(
         ) return null
         val work = scope.async(start = CoroutineStart.LAZY) {
             if (!isCurrent(owner)) throw CancellationException("session retired")
-            operation(session)
+            operation(owner, session)
         }
         owner.operations.add(work)
         work.invokeOnCompletion { synchronized(lock) { owner.operations.remove(work) } }
@@ -278,10 +333,13 @@ class HeadphoneSessionManager(
             }
         }
         owner.collectors += scope.launch(start = CoroutineStart.LAZY) {
-            session.profile.collect { value -> update(owner) { it.copy(profile = value) } }
-        }
-        owner.collectors += scope.launch(start = CoroutineStart.LAZY) {
-            session.state.collect { value -> update(owner) { it.copy(state = value) } }
+            combine(session.profile, session.state, ::Pair).collect { (profile, state) ->
+                update(owner) {
+                    val extensions = ExtensionPayloadLimits.fitSnapshotValues(profile?.extensions.orEmpty(), state.extensions)
+                    val boundedState = if (extensions === state.extensions) state else state.copy(extensions = extensions)
+                    it.copy(profile = profile, state = boundedState)
+                }
+            }
         }
         owner.collectors += scope.launch(start = CoroutineStart.LAZY) {
             session.operations.collect { value ->

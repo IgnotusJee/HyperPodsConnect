@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.util.Log
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -32,6 +33,7 @@ import moe.chenxy.headphones.core.operation.OperationResult
 import moe.chenxy.headphones.core.operation.RequestId
 import moe.chenxy.headphones.core.session.DisconnectCause
 import moe.chenxy.headphones.core.session.SessionState
+import moe.chenxy.headphones.engine.ConnectionRequest
 import moe.chenxy.headphones.engine.DriverRegistry
 import moe.chenxy.headphones.engine.HeadphoneSessionManager
 import moe.chenxy.headphones.engine.HeadphoneSnapshot
@@ -114,42 +116,32 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
         }
     }
 
-    suspend fun connectDevice(context: Context, device: BluetoothDevice, automatic: Boolean): Long? {
-        initialize(context)
-        registerDrivers()
-        val candidate = candidate(device)
-        val transportFactory = AndroidBluetoothTransportFactory(
-            this.context,
-            device,
-            DefaultDriverCatalog.gattDeviceResolver(this.context),
-        )
-        return if (automatic) manager.autoConnect(candidate, transportFactory)
-            else manager.connect(candidate, transportFactory)
-    }
-
-    fun canAutoConnect(
+    suspend fun connectDevice(
         context: Context,
         device: BluetoothDevice,
-    ): Boolean {
+        prefs: SharedPreferences,
+        request: ConnectionRequest,
+        onAdmission: () -> Unit,
+    ): Long? {
         initialize(context)
-        registerDrivers()
-        return registry.resolve(candidate(device))?.let(DriverRegistry::canAutoConnect) == true
+        DefaultDriverCatalog.register(prefs, registry)
+        return manager.connect(candidate(device), request) { vendorId ->
+            AndroidBluetoothTransportFactory(
+                this.context,
+                device,
+                DefaultDriverCatalog.gattDeviceResolver(this.context, vendorId),
+            ).also {
+                // The manager calls the factory only for a new owner, before publishing its snapshot.
+                onAdmission()
+            }
+        }
     }
 
-    fun canConnectFromProfile(
-        context: Context,
-        device: BluetoothDevice,
-    ): Boolean {
-        initialize(context)
-        registerDrivers()
+    fun canConnectFromProfile(prefs: SharedPreferences, device: BluetoothDevice): Boolean {
+        DefaultDriverCatalog.register(prefs, registry)
         val candidate = candidate(device)
-        return registry.resolve(candidate)?.let {
-            DriverRegistry.canConnectFromProfile(it, candidate)
-        } == true
-    }
-
-    private fun registerDrivers() {
-        DefaultDriverCatalog.register(context, registry)
+        val match = registry.resolve(candidate) ?: return false
+        return DriverRegistry.canConnectFromProfile(match, candidate)
     }
 
     override suspend fun connect(
@@ -269,7 +261,7 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
         val advertisedUuids = device.uuids?.map { it.uuid.toString() }?.toSet().orEmpty()
         val identity = DeviceIdentity(
             id = DeviceId.fromAddress(device.address),
-            vendorId = DefaultDriverCatalog.inferVendor(device.name, advertisedUuids),
+            vendorId = null,
             primaryAddress = device.address,
         )
         return DeviceCandidate(

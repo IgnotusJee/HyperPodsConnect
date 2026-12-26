@@ -6,12 +6,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.hyperpods.connect.ipc.BatteryPayload
 import org.hyperpods.connect.ipc.CapabilityPayload
 import org.hyperpods.connect.ipc.FeatureValuePayload
+import org.hyperpods.connect.ipc.ExtensionCapabilityPayload
 import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.ipc.HeadphoneSnapshotPayload
 import org.hyperpods.connect.ipc.IpcConnectionState
 import org.hyperpods.connect.ipc.OperationPayload
 import moe.chenxy.headphones.core.feature.EqualizerCurve
 import moe.chenxy.headphones.core.feature.EqualizerCurveSpec
+import moe.chenxy.headphones.core.feature.FeatureId
 
 enum class UiConnectionState { DISCONNECTED, CONNECTING, CONNECTED, ERROR }
 
@@ -24,11 +26,13 @@ data class UiFeatureOption(
 
 data class UiOperation(
     val requestId: String,
-    val featureId: String,
+    val featureId: String?,
     val status: UiOperationStatus,
     val phase: String,
     val failure: String?,
     val detail: String?,
+    val operationKind: String? = null,
+    val extensionId: String? = null,
 )
 
 data class UiFeatureState(
@@ -76,6 +80,8 @@ data class HeadphoneUiState(
     val features: Map<String, UiFeatureState> = emptyMap(),
     val equalizerCurve: UiEqualizerCurveState? = null,
     val lastOperation: UiOperation? = null,
+    val extensions: Map<String, FeatureValuePayload> = emptyMap(),
+    val extensionCapabilities: Map<String, ExtensionCapabilityPayload> = emptyMap(),
 ) {
     val connected: Boolean get() = connection == UiConnectionState.CONNECTED
     val batteryDisplayTopology: String?
@@ -114,8 +120,12 @@ class HeadphoneUiStateStore {
                 )
         ) return false
 
-        val operation = snapshot.operation?.toUiOperation()
-        val capabilities = snapshot.capabilities.associateBy(CapabilityPayload::featureId)
+        val operation = snapshot.operation
+            ?.takeUnless { it.phase == "REFRESH_COMPLETED" }
+            ?.toUiOperation()
+        val capabilities = snapshot.capabilities
+            .filter { capability -> FeatureId.entries.any { it.name == capability.featureId } }
+            .associateBy(CapabilityPayload::featureId)
         val equalizerCurveSpec = capabilities["EQUALIZER"]?.equalizerCurveSpec?.toDomain()
         val features = capabilities.mapValues { (id, capability) ->
             val value = snapshot.features[id] ?: FeatureValuePayload(
@@ -156,6 +166,8 @@ class HeadphoneUiStateStore {
                 )
             },
             lastOperation = operation,
+            extensions = snapshot.extensions,
+            extensionCapabilities = snapshot.extensionCapabilities,
         )
         return true
     }
@@ -216,6 +228,8 @@ private fun OperationPayload.toUiOperation(): UiOperation = UiOperation(
     phase = phase,
     failure = failure,
     detail = detail,
+    operationKind = operationKind,
+    extensionId = extensionId,
 )
 
 private fun String.humanize(): String =

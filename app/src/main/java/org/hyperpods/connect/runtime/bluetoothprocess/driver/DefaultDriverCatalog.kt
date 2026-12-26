@@ -1,51 +1,43 @@
 package org.hyperpods.connect.runtime.bluetoothprocess.driver
 
 import android.content.Context
+import android.content.SharedPreferences
+import moe.chenxy.headphones.core.device.VendorId
 import moe.chenxy.headphones.engine.DriverRegistry
 import moe.chenxy.headphones.protocol.oppo.compatibility.OppoCompatibilityOverrides
 import moe.chenxy.headphones.protocol.oppo.compatibility.OppoLowLatencyStrategy
 import moe.chenxy.headphones.protocol.oppo.feature.OppoAncEncoding
 import moe.chenxy.headphones.protocol.oppo.session.OppoDriverProvider
-import moe.chenxy.headphones.protocol.oppo.session.OppoSession
-import moe.chenxy.headphones.protocol.sony.profile.SonyProfile
 import moe.chenxy.headphones.protocol.sony.session.SonyDriverProvider
-import moe.chenxy.headphones.core.device.VendorId
-import org.hyperpods.connect.config.ConfigManager
-import org.hyperpods.connect.config.CapabilityOverride
-import org.hyperpods.connect.pods.GameModeImplementation
-import org.hyperpods.connect.utils.OfficialNetworkArtworkCandidate
 import moe.chenxy.headphones.transport.android.AndroidGattDeviceResolver
+import org.hyperpods.connect.config.CapabilityOverride
+import org.hyperpods.connect.config.ConfigManager
+import org.hyperpods.connect.utils.OfficialNetworkArtworkCandidate
 
 /**
  * The only Android-app composition root that knows which vendor drivers ship in this build.
  * Presentation and session orchestration consume only [DriverRegistry].
  */
 object DefaultDriverCatalog {
-    fun register(context: Context, registry: DriverRegistry) {
-        registry.register(OppoDriverProvider(oppoOverrides(context)))
-        registry.register(SonyDriverProvider())
+    private const val LEGACY_OPPO_LATENCY_KEY = "game_mode_implementation"
+
+    /** Older app builds saved this setting only in the module app's local store. */
+    internal fun migrateLegacyOverrides(
+        modulePrefs: SharedPreferences,
+        remotePreferences: () -> SharedPreferences,
+    ) {
+        val saved = modulePrefs.getString(LEGACY_OPPO_LATENCY_KEY, null)
+        if (saved != "standard" && saved != "compatible") return
+        val remote = remotePreferences()
+        if (remote.contains(LEGACY_OPPO_LATENCY_KEY)) return
+        check(remote.edit().putString(LEGACY_OPPO_LATENCY_KEY, saved).commit()) {
+            "Unable to migrate OPPO low-latency preference"
+        }
     }
 
-    /** Vendor hints are confined to the composition root; presentation never sees these rules. */
-    fun inferVendor(name: String?, advertisedUuids: Set<String>): VendorId? {
-        if (advertisedUuids.any {
-                it.equals(SonyProfile.SONY_SPP_V1_UUID, ignoreCase = true) ||
-                    it.equals(SonyProfile.SONY_SPP_V2_UUID, ignoreCase = true)
-            }
-        ) return VendorId.SONY
-        if (advertisedUuids.any { it.equals(OppoSession.OPPO_SPP_UUID, ignoreCase = true) }) {
-            return VendorId.OPPO
-        }
-        val displayName = name.orEmpty()
-        return when {
-            displayName.startsWith("WH-", ignoreCase = true) ||
-                displayName.startsWith("WF-", ignoreCase = true) ||
-                displayName.startsWith("WI-", ignoreCase = true) ||
-                displayName.contains("LinkBuds", ignoreCase = true) -> VendorId.SONY
-            displayName.contains("oppo", ignoreCase = true) ||
-                displayName.contains("oneplus", ignoreCase = true) -> VendorId.OPPO
-            else -> null
-        }
+    fun register(prefs: SharedPreferences, registry: DriverRegistry) {
+        registry.register(OppoDriverProvider(oppoOverrides(prefs)))
+        registry.register(SonyDriverProvider())
     }
 
     fun resolveOfficialArtwork(
@@ -53,30 +45,31 @@ object DefaultDriverCatalog {
         deviceName: String,
         colorId: String?,
     ): OfficialNetworkArtworkCandidate? = when {
-        vendorId.equals(VendorId.SONY.value, ignoreCase = true) ->
+        vendorId.equals(SonyDriverProvider.VENDOR_ID.value, ignoreCase = true) ->
             SonyOfficialArtworkCatalog.resolve(deviceName, colorId)
         else -> null
     }
 
-    fun gattDeviceResolver(context: Context): AndroidGattDeviceResolver =
-        SonyAutoPlayGattDeviceResolver(context)
+    fun gattDeviceResolver(context: Context, vendorId: VendorId): AndroidGattDeviceResolver =
+        when (vendorId) {
+            SonyDriverProvider.VENDOR_ID -> SonyAutoPlayGattDeviceResolver(context)
+            else -> AndroidGattDeviceResolver.DIRECT
+        }
 
-    private fun oppoOverrides(context: Context): OppoCompatibilityOverrides {
-        val prefs = context.getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE)
-        val gameModeImplementation = GameModeImplementation.fromPreference(
-            prefs.getString(GameModeImplementation.PREF_KEY, null),
-        )
+    internal fun oppoOverrides(prefs: SharedPreferences): OppoCompatibilityOverrides {
+        val config = ConfigManager.refreshFromPrefs(prefs)
+        val useCompatibleLatency = prefs.getString(LEGACY_OPPO_LATENCY_KEY, null) == "compatible"
         return OppoCompatibilityOverrides(
-            adaptiveSupported = ConfigManager.adaptiveCapabilityOverride().asBooleanOverride(),
-            spatialAudioSupported = ConfigManager.spatialAudioCapabilityOverride().asBooleanOverride(),
+            adaptiveSupported = config.adaptiveCapabilityOverride.asBooleanOverride(),
+            spatialAudioSupported = config.spatialAudioCapabilityOverride.asBooleanOverride(),
             spatialSoundSwitchSupported =
-                ConfigManager.spatialSoundSwitchCapabilityOverride().asBooleanOverride(),
-            ancEncoding = when (ConfigManager.ancImplementationCapabilityOverride()) {
+                config.spatialSoundSwitchCapabilityOverride.asBooleanOverride(),
+            ancEncoding = when (config.ancImplementationCapabilityOverride) {
                 CapabilityOverride.FORCE_ENABLED -> OppoAncEncoding.COMPATIBLE
                 CapabilityOverride.FORCE_DISABLED -> OppoAncEncoding.STANDARD
                 else -> null
             },
-            lowLatencyStrategy = if (gameModeImplementation == GameModeImplementation.COMPATIBLE) {
+            lowLatencyStrategy = if (useCompatibleLatency) {
                 OppoLowLatencyStrategy.MAIN_AND_LOW_LATENCY_SWITCH
             } else {
                 OppoLowLatencyStrategy.MAIN_SWITCH

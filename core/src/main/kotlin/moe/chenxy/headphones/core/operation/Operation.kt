@@ -2,6 +2,8 @@ package moe.chenxy.headphones.core.operation
 
 import moe.chenxy.headphones.core.feature.EqualizerPreset
 import moe.chenxy.headphones.core.feature.EqualizerCurve
+import moe.chenxy.headphones.core.feature.ExtensionFeatureId
+import moe.chenxy.headphones.core.feature.ExtensionPayloadLimits
 import moe.chenxy.headphones.core.feature.FeatureId
 import moe.chenxy.headphones.core.feature.NoiseControlMode
 import moe.chenxy.headphones.core.feature.SpatialAudioMode
@@ -17,13 +19,22 @@ value class RequestId(val value: String)
  * any caller bypass every capability and safety check in this module.
  */
 sealed interface FeatureCommand {
-    val featureId: FeatureId
+    val featureId: FeatureId?
 
     data object RefreshAll : FeatureCommand {
-        override val featureId: FeatureId get() = FeatureId.BATTERY
+        override val featureId: FeatureId? get() = null
     }
 
     data class Refresh(override val featureId: FeatureId) : FeatureCommand
+
+    data class SetExtension(val id: ExtensionFeatureId, val version: Int, val value: String) : FeatureCommand {
+        override val featureId: FeatureId? get() = null
+
+        init {
+            require(version > 0) { "Extension version must be positive" }
+            ExtensionPayloadLimits.valueBytes(value)
+        }
+    }
 
     data class SetNoiseControl(val mode: NoiseControlMode) : FeatureCommand {
         override val featureId: FeatureId get() = FeatureId.NOISE_CONTROL
@@ -85,16 +96,17 @@ enum class OperationPhase {
     DEVICE_ACCEPTED,
     STATE_CONFIRMED,
     READ_BACK_CONFIRMED,
+    REFRESH_COMPLETED,
     FAILED,
     TIMED_OUT,
     CANCELLED;
 
     val isTerminal: Boolean
-        get() = this == STATE_CONFIRMED || this == READ_BACK_CONFIRMED ||
+        get() = isSuccess ||
             this == FAILED || this == TIMED_OUT || this == CANCELLED
 
     val isSuccess: Boolean
-        get() = this == STATE_CONFIRMED || this == READ_BACK_CONFIRMED
+        get() = this == STATE_CONFIRMED || this == READ_BACK_CONFIRMED || this == REFRESH_COMPLETED
 }
 
 enum class FailureReason {

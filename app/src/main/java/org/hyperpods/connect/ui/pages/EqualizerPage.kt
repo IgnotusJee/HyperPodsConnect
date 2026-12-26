@@ -140,7 +140,7 @@ internal fun EqualizerPage(
                         state = curveState,
                         curve = editorCurve,
                         useCompactVerticalLayout = model.layout == EqualizerEditorLayout.CUSTOM_SECTIONS,
-                        useClearBassLayout = model.layout == EqualizerEditorLayout.CLEAR_BASS,
+                        useDedicatedBassLayout = model.layout == EqualizerEditorLayout.DEDICATED_BASS,
                         enabled = feature.writable && !curveState.stale,
                         onCurveChange = onCurveChange,
                     )
@@ -294,7 +294,7 @@ private fun EqualizerCurveEditor(
     state: UiEqualizerCurveState,
     curve: EqualizerCurve,
     useCompactVerticalLayout: Boolean,
-    useClearBassLayout: Boolean,
+    useDedicatedBassLayout: Boolean,
     enabled: Boolean,
     onCurveChange: (EqualizerCurve) -> Unit,
 ) {
@@ -334,7 +334,7 @@ private fun EqualizerCurveEditor(
                 onValueChangeFinished = commitChanges,
             )
 
-            useClearBassLayout -> {
+            useDedicatedBassLayout -> {
                 val standardIndices = state.spec.bands.indices.filter { index ->
                     state.spec.bands[index].kind == EqualizerBandKind.STANDARD
                 }
@@ -346,7 +346,7 @@ private fun EqualizerCurveEditor(
                     onGainChange = updateGain,
                     onValueChangeFinished = commitChanges,
                 )
-                state.spec.bands.indexOfFirst { it.kind == EqualizerBandKind.CLEAR_BASS }
+                state.spec.bands.indexOfFirst { it.kind == EqualizerBandKind.DEDICATED_BASS }
                     .takeIf { it >= 0 }
                     ?.let { clearBassIndex ->
                         Spacer(Modifier.height(16.dp))

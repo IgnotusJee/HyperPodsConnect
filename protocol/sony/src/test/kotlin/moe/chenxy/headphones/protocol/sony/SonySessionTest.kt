@@ -1,5 +1,6 @@
 package moe.chenxy.headphones.protocol.sony
 
+import moe.chenxy.headphones.protocol.sony.session.SonyDriverProvider
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CoroutineStart
@@ -17,7 +18,6 @@ import moe.chenxy.headphones.core.device.DeviceCandidate
 import moe.chenxy.headphones.core.device.DeviceId
 import moe.chenxy.headphones.core.device.DeviceIdentity
 import moe.chenxy.headphones.core.device.TransportKind
-import moe.chenxy.headphones.core.device.VendorId
 import moe.chenxy.headphones.core.driver.DriverSessionContext
 import moe.chenxy.headphones.core.feature.BatteryComponent
 import moe.chenxy.headphones.core.feature.CompatibilityLevel
@@ -67,9 +67,9 @@ class SonySessionTest {
         assertEquals(CompatibilityLevel.READ_ONLY, session.profile.value?.compatibilityLevel)
         assertEquals("WH-1000XM4", session.profile.value?.model)
         assertEquals("2.5.1", session.state.value.firmware)
-        assertEquals("0x05", session.state.value.vendorStates["sony.model.color"])
+        assertEquals("0x05", session.diagnostics.value["sony.model.color"])
         assertEquals(76, session.state.value.batteries[BatteryComponent.SINGLE]?.level)
-        assertTrue(session.state.value.vendorStates["sony.capability.fingerprint"]?.length == 64)
+        assertTrue(session.diagnostics.value["sony.capability.fingerprint"]?.length == 64)
         assertTrue(transport.ackWrites > 0)
         session.disconnect()
     }
@@ -632,7 +632,7 @@ class SonySessionTest {
         assertTrue(session.profile.value?.capability(FeatureId.WEAR_DETECTION)?.canRead == true)
         assertEquals(WearState.WEARING, session.state.value.wearing[WearComponent.LEFT])
         assertEquals(WearState.REMOVED, session.state.value.wearing[WearComponent.RIGHT])
-        assertEquals("auto-play-ble", session.state.value.vendorStates["sony.wearing.transport"])
+        assertEquals("auto-play-ble", session.diagnostics.value["sony.wearing.transport"])
         assertEquals(
             listOf(
                 SonyProfile.SONY_GATT_TANDEM_V2_HPC_SERVICE_UUID,
@@ -1012,7 +1012,7 @@ class SonySessionTest {
         DeviceCandidate(
             identity = DeviceIdentity(
                 DeviceId.fromAddress("11:22:33:44:55:66"),
-                VendorId.SONY,
+                SonyDriverProvider.VENDOR_ID,
                 "11:22:33:44:55:66",
             ),
             displayName = "WH-1000XM4",

@@ -27,7 +27,7 @@ class AndroidGattTransportFactoryTest {
 
     private fun identity(address: String) = DeviceIdentity(
         id = DeviceId.fromAddress(address),
-        vendorId = VendorId.SONY,
+        vendorId = VendorId("test"),
         primaryAddress = address,
     )
 }

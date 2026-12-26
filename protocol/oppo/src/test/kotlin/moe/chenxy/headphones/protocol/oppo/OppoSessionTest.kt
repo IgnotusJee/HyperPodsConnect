@@ -1,5 +1,6 @@
 package moe.chenxy.headphones.protocol.oppo
 
+import moe.chenxy.headphones.protocol.oppo.session.OppoDriverProvider
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -19,7 +20,6 @@ import moe.chenxy.headphones.core.device.DeviceCandidate
 import moe.chenxy.headphones.core.device.DeviceId
 import moe.chenxy.headphones.core.device.DeviceIdentity
 import moe.chenxy.headphones.core.device.TransportKind
-import moe.chenxy.headphones.core.device.VendorId
 import moe.chenxy.headphones.core.driver.DriverSessionContext
 import moe.chenxy.headphones.core.feature.EvidenceLevel
 import moe.chenxy.headphones.core.feature.EqualizerCurve
@@ -377,7 +377,7 @@ class OppoSessionTest {
     ): OppoSession {
         val identity = DeviceIdentity(
             DeviceId.fromAddress("11:22:33:44:55:66"),
-            VendorId.OPPO,
+            OppoDriverProvider.VENDOR_ID,
             "11:22:33:44:55:66",
         )
         val candidate = DeviceCandidate(
