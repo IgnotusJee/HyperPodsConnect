@@ -1,5 +1,10 @@
-package org.hyperpods.connect.pods
+package moe.chenxy.headphones.protocol.oppo
 
+import moe.chenxy.headphones.protocol.oppo.OppoFixtures.message
+import moe.chenxy.headphones.protocol.oppo.feature.OppoNotificationSupportParser
+import moe.chenxy.headphones.protocol.oppo.frame.OppoFrameStreamDecoder
+import moe.chenxy.headphones.protocol.oppo.message.OppoCommand
+import moe.chenxy.headphones.protocol.oppo.message.OppoMessageCodec
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -7,8 +12,8 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class OppoFrameStreamDecoderTest {
-    private val batteryQuery = OppoPackets.buildPacket(Cmd.QUERY_BATTERY)
-    private val eqQuery = OppoPackets.buildPacket(Cmd.QUERY_EQ_PRESET)
+    private val batteryQuery = OppoMessageCodec.encode(OppoCommand.QUERY_BATTERY)
+    private val eqQuery = OppoMessageCodec.encode(OppoCommand.QUERY_EQ)
 
     @Test
     fun `arbitrary split points produce one complete frame`() {
@@ -24,23 +29,21 @@ class OppoFrameStreamDecoderTest {
     }
 
     @Test
-    fun `current read chunk assumption demonstrably loses a split protocol response`() {
-        val response = OppoPackets.buildPacket(
-            Cmd.NOTIFICATION_SUPPORT_RESPONSE,
+    fun `split chunks require reassembly before a notification response can be parsed`() {
+        val response = OppoMessageCodec.encode(
+            OppoCommand.responseOf(OppoCommand.QUERY_NOTIFICATION_SUPPORT),
             payload = byteArrayOf(0x00, 0x02, 0x01, 0x03),
         )
         val firstRead = response.copyOfRange(0, 6)
         val secondRead = response.copyOfRange(6, response.size)
 
-        // This models the current controller path: each read chunk is sent straight
-        // to a business parser. Neither half can be parsed on its own.
-        assertNull(NotificationSupportParser.parse(firstRead))
-        assertNull(NotificationSupportParser.parse(secondRead))
+        assertNull(OppoMessageCodec.decode(firstRead))
+        assertNull(OppoMessageCodec.decode(secondRead))
 
         val decoder = OppoFrameStreamDecoder()
         assertEquals(emptyList<ByteArray>(), decoder.feed(firstRead))
         val recovered = decoder.feed(secondRead).single()
-        assertArrayEquals(byteArrayOf(0x01, 0x03), NotificationSupportParser.parse(recovered)!!)
+        assertEquals(listOf(0x01, 0x03), OppoNotificationSupportParser.parse(message(recovered)))
     }
 
     @Test
@@ -87,7 +90,7 @@ class OppoFrameStreamDecoderTest {
 
     @Test
     fun `two byte varint frame can arrive in fragments`() {
-        val longFrame = OppoPackets.buildPacket(0x1234, payload = ByteArray(130))
+        val longFrame = OppoMessageCodec.encode(0x1234, payload = ByteArray(130))
         val decoder = OppoFrameStreamDecoder()
 
         assertEquals(emptyList<ByteArray>(), decoder.feed(longFrame.copyOfRange(0, 2)))

@@ -1,5 +1,9 @@
 package moe.chenxy.headphones.protocol.oppo
 
+import moe.chenxy.headphones.protocol.oppo.message.OppoMessage
+import moe.chenxy.headphones.protocol.oppo.message.OppoMessageCodec
+import org.junit.Assert.assertArrayEquals
+
 internal object OppoFixtures {
     private const val DEVICE_CAPTURE = "/fixtures/oppo/device-capture"
     private const val OFFICIAL_SOURCE = "/fixtures/oppo/official-source"
@@ -10,6 +14,15 @@ internal object OppoFixtures {
         .filter(String::isNotEmpty)
         .map { it.toInt(16).toByte() }
         .toByteArray()
+
+    fun message(frame: ByteArray): OppoMessage =
+        checkNotNull(OppoMessageCodec.decode(frame)) { "undecodable frame: " + frame.contentToString() }
+
+    fun assertMatchesCapture(captured: OppoMessage, packet: ByteArray) {
+        // Match the captured sequence in these short, single-length-byte commands.
+        val expected = packet.copyOf().apply { this[6] = captured.sequence.toByte() }
+        assertArrayEquals(captured.raw, expected)
+    }
 
     /** Real-device captures hold one frame per non-empty line. */
     fun deviceCaptureFrames(name: String): List<ByteArray> =
