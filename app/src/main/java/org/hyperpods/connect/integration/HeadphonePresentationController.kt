@@ -9,7 +9,7 @@ import moe.chenxy.headphones.engine.HeadphoneSnapshot
 interface HeadphonePresentationEffects {
     fun onNotificationInvalidated(connection: SessionState)
     fun onBatteryChanged(snapshot: HeadphoneSnapshot, allowConnectedPresentation: Boolean)
-    fun onWearingChanged(previous: HeadphoneState, current: HeadphoneState)
+    fun onWearingChanged(previous: HeadphoneState, snapshot: HeadphoneSnapshot)
     fun onReady(snapshot: HeadphoneSnapshot, enteringReady: Boolean)
 }
 
@@ -67,7 +67,7 @@ class HeadphonePresentationController(
             effects.onBatteryChanged(snapshot, allowConnectedPresentation)
         }
         if (snapshot.state.wearing != previous.wearing && ready) {
-            effects.onWearingChanged(previous, snapshot.state)
+            effects.onWearingChanged(previous, snapshot)
         }
         if (ready) {
             effects.onReady(snapshot, enteringReady && allowConnectedPresentation)

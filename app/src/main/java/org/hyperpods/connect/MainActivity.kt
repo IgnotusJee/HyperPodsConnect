@@ -12,10 +12,16 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import org.hyperpods.connect.config.ConfigManager
+import org.hyperpods.connect.ipc.HeadphoneSnapshotReceiver
 import org.hyperpods.connect.ui.App
 import org.hyperpods.connect.ui.AppLocale
 
 class MainActivity : ComponentActivity() {
+    override fun onResume() {
+        super.onResume()
+        HeadphoneSnapshotReceiver.requestSnapshot(this)
+    }
+
     override fun attachBaseContext(newBase: Context) {
         AppLocale.rememberDeviceLocale(newBase)
         AppLocale.apply(newBase, newBase.getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE).getInt("app_language", AppLocale.SYSTEM))

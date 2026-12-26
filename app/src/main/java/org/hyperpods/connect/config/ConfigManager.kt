@@ -13,6 +13,7 @@ data class AppConfig(
     val islandMode: Int = ConfigManager.ISLAND_MODE_OFFICIAL,
     val islandShowTimings: Set<Int> = emptySet(),
     val connectionPopupEnabled: Boolean = true,
+    val autoLowLatencyEnabled: Boolean = false,
     val notificationClickAction: Int = ConfigManager.NOTIFICATION_CLICK_MODULE_POPUP,
     val moreClickAction: Int = ConfigManager.MORE_CLICK_MODULE,
     val adaptiveCapabilityOverride: Int = ConfigManager.CAPABILITY_OVERRIDE_AUTO,
@@ -29,6 +30,7 @@ object ConfigManager {
     const val PREF_KEY_LOG_LEVEL = "log_level"
     const val PREF_KEY_ISLAND_MODE = "island_mode"
     const val PREF_KEY_ISLAND_SHOW_TIMINGS = "island_show_timings"
+    private const val PREF_KEY_AUTO_LOW_LATENCY = "auto_low_latency_enabled"
     const val PREF_KEY_CONNECTION_POPUP_ENABLED = "connection_popup_enabled"
     const val PREF_KEY_NOTIFICATION_CLICK_ACTION = "notification_click_action"
     const val PREF_KEY_MORE_CLICK_ACTION = "more_click_action"
@@ -127,6 +129,23 @@ object ConfigManager {
         save(prefs, service, config)
     }
 
+    fun syncAutoLowLatency(localPrefs: SharedPreferences, remotePrefs: SharedPreferences): Boolean {
+        if (!localPrefs.contains(PREF_KEY_AUTO_LOW_LATENCY) && !localPrefs.contains("auto_game_mode")) return false
+        val enabled = readAutoLowLatency(localPrefs) ?: return false
+        if (readAutoLowLatency(remotePrefs) == enabled && remotePrefs.contains(PREF_KEY_AUTO_LOW_LATENCY)) return false
+        return remotePrefs.edit().putBoolean(PREF_KEY_AUTO_LOW_LATENCY, enabled).commit()
+    }
+
+    private fun readAutoLowLatency(prefs: SharedPreferences): Boolean? = when {
+        prefs.contains(PREF_KEY_AUTO_LOW_LATENCY) -> prefs.getBoolean(PREF_KEY_AUTO_LOW_LATENCY, false)
+        prefs.contains("auto_game_mode") -> prefs.getBoolean("auto_game_mode", false)
+        else -> null
+    }
+
+    fun updateAutoLowLatency(prefs: SharedPreferences, service: XposedService?, enabled: Boolean) {
+        save(prefs, service, current().copy(autoLowLatencyEnabled = enabled))
+    }
+
     fun updateConnectionPopupEnabled(prefs: SharedPreferences, service: XposedService?, enabled: Boolean) {
         save(prefs, service, current().copy(connectionPopupEnabled = enabled))
     }
@@ -183,6 +202,7 @@ object ConfigManager {
             .putInt(PREF_KEY_LOG_LEVEL, config.logLevel)
             .putInt(PREF_KEY_ISLAND_MODE, config.islandMode)
             .putStringSet(PREF_KEY_ISLAND_SHOW_TIMINGS, config.islandShowTimings.map { it.toString() }.toSet())
+            .putBoolean(PREF_KEY_AUTO_LOW_LATENCY, config.autoLowLatencyEnabled)
             .putBoolean(PREF_KEY_CONNECTION_POPUP_ENABLED, config.connectionPopupEnabled)
             .putInt(PREF_KEY_NOTIFICATION_CLICK_ACTION, config.notificationClickAction)
             .putInt(PREF_KEY_MORE_CLICK_ACTION, config.moreClickAction)
@@ -198,6 +218,7 @@ object ConfigManager {
         val directLogLevel = prefs.getInt(PREF_KEY_LOG_LEVEL, Int.MIN_VALUE)
         val directIslandMode = prefs.getInt(PREF_KEY_ISLAND_MODE, Int.MIN_VALUE)
         val directIslandShowTimings = prefs.getStringSet(PREF_KEY_ISLAND_SHOW_TIMINGS, null)?.mapNotNull { it.toIntOrNull() }?.toSet()
+        val directAutoLowLatency = readAutoLowLatency(prefs)
         val directConnectionPopupEnabled = if (prefs.contains(PREF_KEY_CONNECTION_POPUP_ENABLED)) {
             prefs.getBoolean(PREF_KEY_CONNECTION_POPUP_ENABLED, true)
         } else null
@@ -219,6 +240,7 @@ object ConfigManager {
                 islandMode = directIslandMode.takeIf { it != Int.MIN_VALUE } ?: config.islandMode,
                 islandShowTimings = directIslandShowTimings ?: config.islandShowTimings,
                 connectionPopupEnabled = directConnectionPopupEnabled ?: config.connectionPopupEnabled,
+                autoLowLatencyEnabled = directAutoLowLatency ?: config.autoLowLatencyEnabled,
                 notificationClickAction = directNotificationClickAction.takeIf { it != Int.MIN_VALUE } ?: config.notificationClickAction,
                 moreClickAction = directMoreClickAction.takeIf { it != Int.MIN_VALUE } ?: config.moreClickAction,
                 adaptiveCapabilityOverride = directAdaptiveCapabilityOverride.takeIf { it != Int.MIN_VALUE } ?: config.adaptiveCapabilityOverride,
@@ -233,6 +255,7 @@ object ConfigManager {
             islandMode = directIslandMode.takeIf { it != Int.MIN_VALUE } ?: config.islandMode,
             islandShowTimings = directIslandShowTimings ?: config.islandShowTimings,
             connectionPopupEnabled = directConnectionPopupEnabled ?: config.connectionPopupEnabled,
+            autoLowLatencyEnabled = directAutoLowLatency ?: config.autoLowLatencyEnabled,
             notificationClickAction = directNotificationClickAction.takeIf { it != Int.MIN_VALUE } ?: config.notificationClickAction,
             moreClickAction = directMoreClickAction.takeIf { it != Int.MIN_VALUE } ?: config.moreClickAction,
             adaptiveCapabilityOverride = directAdaptiveCapabilityOverride.takeIf { it != Int.MIN_VALUE } ?: config.adaptiveCapabilityOverride,

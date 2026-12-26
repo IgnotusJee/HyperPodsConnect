@@ -8,8 +8,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.util.Log
+import android.os.SystemClock
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.withContext
@@ -18,15 +20,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import moe.chenxy.headphones.core.device.DeviceCandidate
 import moe.chenxy.headphones.core.device.DeviceId
 import moe.chenxy.headphones.core.device.DeviceIdentity
 import moe.chenxy.headphones.core.device.TransportKind
 import moe.chenxy.headphones.core.feature.FeatureId
+import moe.chenxy.headphones.core.operation.FailureReason
 import moe.chenxy.headphones.core.operation.FeatureCommand
 import moe.chenxy.headphones.core.operation.OperationEvent
 import moe.chenxy.headphones.core.operation.OperationResult
@@ -40,10 +40,15 @@ import moe.chenxy.headphones.engine.HeadphoneSnapshot
 import moe.chenxy.headphones.engine.SessionTarget
 import moe.chenxy.headphones.engine.SessionRuntimeHost
 import moe.chenxy.headphones.transport.android.AndroidBluetoothTransportFactory
+import org.hyperpods.connect.ipc.CommandResultReply
+import org.hyperpods.connect.ipc.CommandResultStatus
+import org.hyperpods.connect.ipc.OperationPayload
+import org.hyperpods.connect.ipc.toPayload
 import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.ipc.HeadphoneIpcContract
 import org.hyperpods.connect.ipc.HeadphoneSnapshotPayload
 import org.hyperpods.connect.ipc.IpcReplayGuard
+import org.hyperpods.connect.ipc.IpcCommandPayload
 import org.hyperpods.connect.ipc.IpcSenderPolicy
 import org.hyperpods.connect.ipc.IpcCommandValidator
 import org.hyperpods.connect.ipc.isSentFrom
@@ -52,6 +57,7 @@ import org.hyperpods.connect.pods.HeadphoneSessionCoordinator
 import org.hyperpods.connect.runtime.bluetoothprocess.driver.DefaultDriverCatalog
 import org.hyperpods.connect.runtime.bluetoothprocess.driver.DriverSessionDiagnostics
 import org.hyperpods.connect.BuildConfig
+import org.hyperpods.connect.hook.HeadsetStateDispatcher
 
 /**
  * The sole control-session authority in com.android.bluetooth.
@@ -67,7 +73,9 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
     private val registry = DriverRegistry()
     private val manager = HeadphoneSessionManager(registry, scope)
     internal val hostInstanceId = UUID.randomUUID().toString()
-    private val commandReplayGuard = IpcReplayGuard()
+    private val controlReplayGuard = IpcReplayGuard()
+    private val queryReplayGuard = IpcReplayGuard()
+    private val commandResults = CommandResultLedger(SystemClock::elapsedRealtime)
     private lateinit var context: Context
     private var vendorEventJob: Job? = null
     private var vendorEventGeneration = -1L
@@ -81,32 +89,29 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
         this.context.registerReceiver(commandReceiver, IntentFilter().apply {
             addAction(HeadphoneIpcContract.ACTION_HEADPHONE_COMMAND)
         }, Context.RECEIVER_EXPORTED)
-        scope.launch {
-            manager.snapshot.collect { value ->
-                value ?: return@collect
-                val failure = value.connection as? SessionState.Failed
-                Log.d(
-                    "HyperPodsConnect-Engine",
-                    "snapshot generation=${value.generationId} " +
-                        "vendor=${value.profile?.vendorId?.value} " +
-                        "transport=${value.profile?.transport} " +
-                        "connection=${value.connection::class.simpleName.orEmpty()} compatibility=" +
-                        "${value.profile?.compatibilityLevel} model=${value.profile?.model} " +
-                        "firmware=${value.state.firmware ?: value.profile?.firmware} " +
-                        "batteries=${value.state.batteries}" +
-                        if (failure == null) {
-                            ""
-                        } else {
-                            " failure=${failure.category}/${failure.cause}" +
-                                " detail=${failure.detail?.redactBluetoothAddresses()}"
-                        },
-                )
-                attachVendorEvents(value)
-                // Notification and island effects consume the brand-neutral snapshot.
-                withContext(Dispatchers.Main.immediate) {
-                    HeadphoneSessionCoordinator.onEngineSnapshot(value)
-                }
-                publishSnapshot(value)
+        collectHostSnapshots(scope, manager.snapshot, publish = { publishSnapshot(it) }) { value ->
+            val failure = value.connection as? SessionState.Failed
+            Log.d(
+                "HyperPodsConnect-Engine",
+                "snapshot generation=${value.generationId} " +
+                    "vendor=${value.profile?.vendorId?.value} " +
+                    "transport=${value.profile?.transport} " +
+                    "connection=${value.connection::class.simpleName.orEmpty()} compatibility=" +
+                    "${value.profile?.compatibilityLevel} model=${value.profile?.model} " +
+                    "firmware=${value.state.firmware ?: value.profile?.firmware} " +
+                    "batteries=${value.state.batteries}" +
+                    if (failure == null) {
+                        ""
+                    } else {
+                        " failure=${failure.category}/${failure.cause}" +
+                            " detail=${failure.detail?.redactBluetoothAddresses()}"
+                    },
+            )
+            if (!isCurrentSnapshot(value)) return@collectHostSnapshots
+            attachVendorEvents(value)
+            // Notification and island effects consume the brand-neutral snapshot.
+            withContext(Dispatchers.Main.immediate) {
+                if (isCurrentSnapshot(value)) HeadphoneSessionCoordinator.onEngineSnapshot(value)
             }
         }
         scope.launch {
@@ -158,60 +163,98 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
         requestId: RequestId?,
     ): OperationResult = manager.execute(target, command, requestId)
 
+    internal suspend fun enableLowLatency(target: SessionTarget, expectedRevision: Long): OperationResult =
+        manager.execute(target, FeatureCommand.SetLowLatency(true), null, expectedRevision)
+
     internal fun commandTarget(value: HeadphoneSnapshot): HeadphoneCommandTarget =
         HeadphoneCommandTarget(hostInstanceId, value.deviceId.value, value.generationId, value.profile?.vendorId?.value)
 
-    private fun executeAsync(target: SessionTarget, command: FeatureCommand, requestId: String) {
+    private fun isCurrentSnapshot(value: HeadphoneSnapshot): Boolean =
+        snapshot.value?.let {
+            it.generationId == value.generationId && it.snapshotRevision == value.snapshotRevision
+        } == true
+
+    private fun executeAsync(
+        key: CommandResultLedger.Key,
+        identity: CommandResultLedger.Identity,
+    ) {
         scope.launch {
-            if (snapshot.value?.matchesReadyTarget(target) != true) return@launch
-            val result = manager.execute(target, command, RequestId(requestId))
-            val collected = withTimeoutOrNull(TERMINAL_SNAPSHOT_TIMEOUT_MILLIS) {
-                snapshot.filterNotNull().first { candidate ->
-                    !candidate.matchesReadyTarget(target) || candidate.matchesTerminalOperation(target, result)
+            val target = identity.target
+            val requestId = RequestId(key.requestId)
+            val current = snapshot.value
+            val result = try {
+                when {
+                    current == null || commandTarget(current) != target || current.connection is SessionState.Idle ->
+                        OperationResult.failed(requestId, FailureReason.GENERATION_INVALIDATED)
+                    else -> manager.execute(SessionTarget(DeviceId(target.deviceId), target.generationId),
+                        identity.command, requestId)
                 }
+            } catch (_: CancellationException) {
+                OperationResult.failed(requestId, FailureReason.CANCELLED)
+            } catch (error: Exception) {
+                Log.w("HyperPodsConnect-Engine", "Command failed", error)
+                OperationResult.failed(requestId, FailureReason.TRANSPORT_ERROR)
             }
-            val current = snapshot.value?.takeIf { it.matchesReadyTarget(target) } ?: return@launch
-            val reply = collected?.takeIf { it.matchesTerminalOperation(target, result) }
-                ?: current.withTerminalOperation(target, command, result, System.currentTimeMillis())
-            reply?.let { publishSnapshot(it, requestId) }
+            commandResults.complete(key, result)
+            val operation = result.toPayload(identity.command)
+            sendResult(key.caller, CommandResultReply(
+                key.requestId, key.requestId, hostInstanceId, target, CommandResultStatus.TERMINAL, operation,
+                IpcCommandPayload.from(identity.command),
+            ))
+            snapshot.value?.takeIf { commandTarget(it) == target && it.connection is SessionState.Ready }
+                ?.let { publishSnapshot(it, key.requestId, key.caller, operation.takeUnless {
+                    identity.command == FeatureCommand.RefreshAll || identity.command is FeatureCommand.Refresh
+                }) }
         }
     }
 
-    private fun refreshAsync(target: SessionTarget, featureIds: Set<FeatureId>, requestId: String) {
-        scope.launch {
-            manager.refresh(target, featureIds)
-            snapshot.value?.takeIf { it.matchesSessionTarget(target) }
-                ?.let { publishSnapshot(it, requestId) }
-        }
+    private fun sendResult(caller: String, reply: CommandResultReply) {
+        context.sendIdentitySharedBroadcast(HeadphoneIpcContract.commandResultIntent(reply, caller))
     }
 
     override suspend fun disconnect(cause: DisconnectCause) = manager.disconnect(cause)
 
-    fun disconnectAsync(cause: DisconnectCause = DisconnectCause.REQUESTED) {
-        scope.launch(start = CoroutineStart.UNDISPATCHED) { disconnect(cause) }
+    fun disconnectAsync(cause: DisconnectCause = DisconnectCause.REQUESTED, target: SessionTarget? = null) {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { manager.disconnect(cause, target) }
     }
 
-    suspend fun sendDebugFrame(bytes: ByteArray): Boolean {
+    internal suspend fun confirmedNoiseControl(target: HeadphoneCommandTarget) =
+        manager.activeSession(SessionTarget(DeviceId(target.deviceId), target.generationId))
+            ?.state?.value?.noiseControl?.confirmed
+
+    suspend fun sendDebugFrame(target: HeadphoneCommandTarget, bytes: ByteArray, unlocked: () -> Boolean): Boolean {
         if (!BuildConfig.ALLOW_RAW_PROTOCOL_CONSOLE) return false
-        return DriverSessionDiagnostics.sendDebugFrame(manager.activeSession(), bytes)
-    }
-
-    fun publishCurrentSnapshot(requestId: String? = null) {
-        snapshot.value?.let { publishSnapshot(it, requestId) }
-    }
-
-    private fun publishSnapshot(value: HeadphoneSnapshot, requestId: String? = null) {
-        if (!::context.isInitialized) return
-        val payload = HeadphoneSnapshotPayload.from(value, hostInstanceId)
-        HeadphoneIpcContract.eventTargets.forEach { target ->
-            context.sendIdentitySharedBroadcast(
-                HeadphoneIpcContract.eventIntent(
-                    snapshot = payload,
-                    requestId = requestId,
-                    targetPackage = target,
-                ),
-            )
+        val session = manager.activeSession(SessionTarget(DeviceId(target.deviceId), target.generationId))
+        return DriverSessionDiagnostics.sendDebugFrame(session, bytes) {
+            unlocked() && snapshot.value?.let { it.connection is SessionState.Ready && commandTarget(it) == target } == true
         }
+    }
+
+    private fun publishCurrentSnapshot(requestId: String, caller: String) {
+        val current = snapshot.value
+        if (current == null) {
+            sendSnapshot(HeadphoneSnapshotPayload.coldIdle(hostInstanceId, System.currentTimeMillis()), requestId, caller)
+        } else {
+            publishSnapshot(current, requestId, caller)
+        }
+    }
+
+    private fun publishSnapshot(
+        value: HeadphoneSnapshot,
+        requestId: String? = null,
+        caller: String? = null,
+        operation: OperationPayload? = null,
+    ) {
+        val payload = HeadphoneSnapshotPayload.from(value, hostInstanceId).copy(operation = operation)
+        if (caller == null) {
+            HeadphoneIpcContract.eventTargets.forEach { sendSnapshot(payload, null, it) }
+        } else {
+            sendSnapshot(payload, requestId, caller)
+        }
+    }
+
+    private fun sendSnapshot(payload: HeadphoneSnapshotPayload, requestId: String?, caller: String) {
+        context.sendIdentitySharedBroadcast(HeadphoneIpcContract.eventIntent(payload, requestId, caller))
     }
 
     private suspend fun attachVendorEvents(value: HeadphoneSnapshot) {
@@ -238,21 +281,49 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
     private val commandReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (!isSentFrom(IpcSenderPolicy.commandSenders)) return
+            val caller = getSentFromPackage() ?: return
             val envelope = intent?.let(HeadphoneIpcContract::decodeCommand) ?: return
-            if (!commandReplayGuard.accept(envelope.requestId, envelope.timestamp)) return
+            val requestId = envelope.requestId
+            val replayKey = "$caller:$requestId"
             if (IpcCommandValidator.isSnapshotRequest(envelope)) {
-                publishCurrentSnapshot(envelope.requestId)
+                if (controlReplayGuard.accept(replayKey, envelope.timestamp)) publishCurrentSnapshot(requestId, caller)
                 return
             }
-            val current = snapshot.value?.takeIf { it.connection !is SessionState.Idle } ?: return
-            if (!IpcCommandValidator.targetsCurrentSession(envelope, commandTarget(current))) return
-            val validated = envelope.target ?: return
-            val target = SessionTarget(DeviceId(validated.deviceId), validated.generationId)
-            when (val command = envelope.payload.toFeatureCommand()) {
-                null -> return
-                FeatureCommand.RefreshAll -> refreshAsync(target, emptySet(), envelope.requestId)
-                is FeatureCommand.Refresh -> refreshAsync(target, setOf(command.featureId), envelope.requestId)
-                else -> executeAsync(target, command, envelope.requestId)
+            if (IpcCommandValidator.isModuleSessionCommand(envelope.payload)) {
+                if (caller in IpcSenderPolicy.moduleOnly && controlReplayGuard.accept(replayKey, envelope.timestamp)) {
+                    HeadsetStateDispatcher.handleSessionCommand(this@BluetoothProcessRuntimeHost.context, envelope) { failure ->
+                        val target = checkNotNull(envelope.target)
+                        sendResult(caller, CommandResultReply(
+                            requestId, requestId, hostInstanceId, target, CommandResultStatus.TERMINAL,
+                            OperationPayload(requestId, phase = if (failure == null) "STATE_CONFIRMED" else "FAILED",
+                                failure = failure?.name, detail = null, atMillis = System.currentTimeMillis(),
+                                operationKind = envelope.payload.type),
+                            envelope.payload,
+                        ))
+                    }
+                }
+                return
+            }
+            val target = envelope.target ?: return
+            if (envelope.payload.type == HeadphoneIpcContract.TYPE_REQUEST_COMMAND_RESULT) {
+                if (!queryReplayGuard.accept(replayKey, envelope.timestamp)) return
+                val original = envelope.payload.originalRequestId ?: return
+                sendResult(caller, commandResults.reply(CommandResultLedger.Key(caller, original), requestId, target, hostInstanceId))
+                return
+            }
+            val command = envelope.payload.toFeatureCommand() ?: return
+            val key = CommandResultLedger.Key(caller, requestId)
+            val identity = CommandResultLedger.Identity(target, command)
+            when (commandResults.reserve(key, identity, envelope.timestamp)) {
+                CommandResultLedger.Admission.RESERVED -> executeAsync(key, identity)
+                CommandResultLedger.Admission.DUPLICATE -> Unit
+                CommandResultLedger.Admission.CONFLICT -> {
+                    val rejected = OperationResult.failed(RequestId(requestId), FailureReason.VALUE_OUT_OF_RANGE,
+                        "Request ID already belongs to another command")
+                    sendResult(caller, CommandResultReply(requestId, requestId, hostInstanceId, target, CommandResultStatus.TERMINAL,
+                        rejected.toPayload(command), IpcCommandPayload.from(command)))
+                }
+                CommandResultLedger.Admission.REJECTED -> Unit
             }
         }
     }
@@ -284,5 +355,15 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
     private val BLUETOOTH_ADDRESS_PATTERN =
         Regex("(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
 
-    private const val TERMINAL_SNAPSHOT_TIMEOUT_MILLIS = 2_000L
+}
+
+/** The host supplies a supervisor scope so presentation failure cannot cancel publication. */
+internal fun collectHostSnapshots(
+    scope: CoroutineScope,
+    snapshots: StateFlow<HeadphoneSnapshot?>,
+    publish: (HeadphoneSnapshot) -> Unit,
+    present: suspend (HeadphoneSnapshot) -> Unit,
+) {
+    scope.launch { snapshots.collect { value -> value?.let(publish) } }
+    scope.launch { snapshots.collect { value -> if (value != null) present(value) } }
 }

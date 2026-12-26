@@ -425,10 +425,11 @@ class OppoSession(
     }
 
     /** Debug-only facade entry; callers remain responsible for release gating. */
-    suspend fun sendDebugFrame(bytes: ByteArray): TransportWriteResult {
+    suspend fun sendDebugFrame(bytes: ByteArray, mayWrite: () -> Boolean = { true }): TransportWriteResult {
         val owner = _connection.value
         return try {
             transaction(owner) { active ->
+                if (!mayWrite()) return@transaction null
                 _events.tryEmit(OppoSessionEvent.TxFrame(bytes.copyOf()))
                 active.write(bytes)
             }

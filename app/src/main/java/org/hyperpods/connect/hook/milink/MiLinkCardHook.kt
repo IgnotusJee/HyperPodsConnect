@@ -7,6 +7,7 @@ import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import org.hyperpods.connect.ipc.HeadphoneSnapshotReceiver
 import android.view.ViewGroup
 import android.widget.ImageView
 import java.lang.ref.WeakReference
@@ -50,7 +51,10 @@ internal class MiLinkCardHook(
 
     fun install() {
         hook.hookAfter(checkNotNull(hook.resolveMethod(required[0]))) {
-            (instance as? View)?.let(::bind)
+            (instance as? View)?.let { view ->
+                HeadphoneSnapshotReceiver.requestSnapshot(view.context)
+                bind(view)
+            }
         }
         hook.hookBefore(checkNotNull(hook.resolveMethod(required[1]))) {
             (instance as? View)?.let(::unbind)

@@ -16,10 +16,10 @@ class HeadphoneUiStateStoreTest {
     @Test
     fun `switching driver keeps the same vendor-neutral UI`() {
         val first = HeadphoneUiStateStore().apply {
-            accept(fakeSnapshot(vendor = "OPPO", deviceId = "oppo-device"))
+            acceptFixture(fakeSnapshot(vendor = "OPPO", deviceId = "oppo-device"))
         }.state.value
         val second = HeadphoneUiStateStore().apply {
-            accept(fakeSnapshot(vendor = "FAKE", deviceId = "fake-device"))
+            acceptFixture(fakeSnapshot(vendor = "FAKE", deviceId = "fake-device"))
         }.state.value
 
         assertEquals(first.batteries, second.batteries)
@@ -30,7 +30,7 @@ class HeadphoneUiStateStoreTest {
     @Test
     fun `fake driver renders battery ANC EQ and failure state`() {
         val store = HeadphoneUiStateStore()
-        store.accept(
+        store.acceptFixture(
             fakeSnapshot(
                 operation = OperationPayload(
                     requestId = "fake-failure",
@@ -53,7 +53,7 @@ class HeadphoneUiStateStoreTest {
     @Test
     fun `headband topology reaches the vendor neutral UI state`() {
         val store = HeadphoneUiStateStore()
-        store.accept(fakeSnapshot(topology = "HEADBAND"))
+        store.acceptFixture(fakeSnapshot(topology = "HEADBAND"))
 
         assertEquals("HEADBAND", store.state.value.topology)
     }
@@ -71,7 +71,7 @@ class HeadphoneUiStateStoreTest {
     @Test
     fun `smart noise control active mode reaches the vendor neutral UI state`() {
         val store = HeadphoneUiStateStore()
-        store.accept(fakeSnapshot(noiseControlActiveMode = "NOISE_CANCELLATION_MEDIUM"))
+        store.acceptFixture(fakeSnapshot(noiseControlActiveMode = "NOISE_CANCELLATION_MEDIUM"))
 
         assertEquals("NOISE_CANCELLATION_MEDIUM", store.state.value.noiseControlActiveMode)
     }
@@ -85,7 +85,7 @@ class HeadphoneUiStateStoreTest {
                 capability("EQUALIZER", canRead = true, canWrite = false, evidence = "VERIFIED"),
             ),
         )
-        store.accept(snapshot)
+        store.acceptFixture(snapshot)
 
         assertNull(store.state.value.feature("SPATIAL_AUDIO"))
         assertTrue(store.state.value.feature("EQUALIZER")!!.readOnly)
@@ -95,7 +95,7 @@ class HeadphoneUiStateStoreTest {
     @Test
     fun `pending timeout and confirmed are distinct UI states`() {
         val store = HeadphoneUiStateStore()
-        store.accept(
+        store.acceptFixture(
             fakeSnapshot(
                 lowLatency = FeatureValuePayload("false", "true", false, "LOCAL_PENDING"),
                 operation = operation("SENT"),
@@ -105,7 +105,7 @@ class HeadphoneUiStateStoreTest {
         assertEquals("true", store.state.value.feature("LOW_LATENCY")?.displayed)
         assertEquals(UiOperationStatus.PENDING, store.state.value.lastOperation?.status)
 
-        store.accept(
+        store.acceptFixture(
             fakeSnapshot(
                 lowLatency = FeatureValuePayload("false", null, false, "READ_BACK"),
                 operation = operation("TIMED_OUT", "TIMEOUT"),
@@ -115,7 +115,7 @@ class HeadphoneUiStateStoreTest {
         assertEquals("false", store.state.value.feature("LOW_LATENCY")?.displayed)
         assertEquals(UiOperationStatus.TIMED_OUT, store.state.value.lastOperation?.status)
 
-        store.accept(
+        store.acceptFixture(
             fakeSnapshot(
                 lowLatency = FeatureValuePayload("true", null, false, "READ_BACK"),
                 operation = operation("READ_BACK_CONFIRMED"),
@@ -140,7 +140,7 @@ class HeadphoneUiStateStoreTest {
             ),
         )
 
-        store.accept(snapshot)
+        store.acceptFixture(snapshot)
 
         val level = store.state.value.feature("AMBIENT_SOUND_LEVEL")!!
         assertTrue(level.writable)
@@ -151,31 +151,31 @@ class HeadphoneUiStateStoreTest {
     @Test
     fun `older generation cannot replace current UI state`() {
         val store = HeadphoneUiStateStore()
-        store.accept(fakeSnapshot(generation = 7, title = "Current"))
-        store.accept(fakeSnapshot(generation = 6, title = "Old"))
+        store.acceptFixture(fakeSnapshot(generation = 7, title = "Current"))
+        store.acceptFixture(fakeSnapshot(generation = 6, title = "Old", emittedAtMillis = 13))
 
         assertEquals("Current", store.state.value.title)
-        assertEquals(7, store.state.value.generationId)
+        assertEquals(7L, store.state.value.generationId)
     }
 
     @Test
     fun `older snapshot in the same generation cannot replace current UI state`() {
         val store = HeadphoneUiStateStore()
-        store.accept(fakeSnapshot(title = "Current", emittedAtMillis = 20))
-        store.accept(fakeSnapshot(title = "Old", emittedAtMillis = 10))
+        store.acceptFixture(fakeSnapshot(title = "Current", emittedAtMillis = 20))
+        store.acceptFixture(fakeSnapshot(title = "Old", emittedAtMillis = 10))
 
         assertEquals("Current", store.state.value.title)
-        assertEquals(20, store.state.value.emittedAtMillis)
+        assertEquals(20L, store.state.value.emittedAtMillis)
     }
 
     @Test
     fun `late snapshot from previous device cannot replace current device`() {
         val store = HeadphoneUiStateStore()
-        store.accept(fakeSnapshot(deviceId = "device-a", generation = 1, title = "A", emittedAtMillis = 10))
-        store.accept(fakeSnapshot(deviceId = "device-b", generation = 2, title = "B", emittedAtMillis = 20))
+        store.acceptFixture(fakeSnapshot(deviceId = "device-a", generation = 1, title = "A", emittedAtMillis = 10))
+        store.acceptFixture(fakeSnapshot(deviceId = "device-b", generation = 2, title = "B", emittedAtMillis = 20))
 
         assertFalse(
-            store.accept(
+            store.acceptFixture(
                 fakeSnapshot(deviceId = "device-a", generation = 1, title = "Late A", emittedAtMillis = 30),
             ),
         )
@@ -185,13 +185,14 @@ class HeadphoneUiStateStoreTest {
     @Test
     fun `new bluetooth host accepts generation reset`() {
         val store = HeadphoneUiStateStore()
-        store.accept(fakeSnapshot(hostInstanceId = "host-old", generation = 7, title = "Old host"))
+        store.acceptFixture(fakeSnapshot(hostInstanceId = "host-old", generation = 7, title = "Old host"))
 
-        assertTrue(
-            store.accept(fakeSnapshot(hostInstanceId = "host-new", generation = 1, title = "New host")),
-        )
+        val replacement = fakeSnapshot(hostInstanceId = "host-new", generation = 1, title = "New host")
+        assertEquals(SnapshotReceipt.RESYNC, store.receive(replacement, null, 2))
+        assertTrue(store.requestResync("replacement", 10, 2))
+        assertEquals(SnapshotReceipt.APPLIED, store.receive(replacement, "replacement", 3))
         assertEquals("New host", store.state.value.title)
-        assertEquals(1, store.state.value.generationId)
+        assertEquals(1L, store.state.value.generationId)
     }
 
     @Test
@@ -199,8 +200,8 @@ class HeadphoneUiStateStoreTest {
         val store = HeadphoneUiStateStore()
         val snapshot = fakeSnapshot()
 
-        assertTrue(store.accept(snapshot))
-        assertFalse(store.accept(snapshot))
+        assertTrue(store.acceptFixture(snapshot))
+        assertFalse(store.acceptFixture(snapshot))
     }
 
     private fun fakeSnapshot(
@@ -254,6 +255,7 @@ class HeadphoneUiStateStoreTest {
         ),
         operation = operation,
         emittedAtMillis = emittedAtMillis,
+        snapshotRevision = emittedAtMillis,
     )
 
     private fun capability(

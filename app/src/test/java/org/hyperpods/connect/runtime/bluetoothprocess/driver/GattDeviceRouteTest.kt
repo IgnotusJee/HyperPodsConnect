@@ -166,7 +166,7 @@ class GattDeviceRouteTest {
         val presentation = HeadphonePresentationController(object : HeadphonePresentationEffects {
             override fun onNotificationInvalidated(connection: SessionState) = Unit
             override fun onBatteryChanged(snapshot: HeadphoneSnapshot, allowConnectedPresentation: Boolean) = Unit
-            override fun onWearingChanged(previous: HeadphoneState, current: HeadphoneState) = Unit
+            override fun onWearingChanged(previous: HeadphoneState, snapshot: HeadphoneSnapshot) = Unit
             override fun onReady(snapshot: HeadphoneSnapshot, enteringReady: Boolean) {
                 readyEdges += snapshot.generationId to enteringReady
             }

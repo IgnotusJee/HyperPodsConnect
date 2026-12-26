@@ -22,7 +22,6 @@ import org.hyperpods.connect.BuildConfig
 import org.hyperpods.connect.ipc.HeadphoneSnapshotReceiver
 import org.hyperpods.connect.ipc.IpcSenderPolicy
 import org.hyperpods.connect.ipc.isSentFrom
-import org.hyperpods.connect.ipc.sendIdentitySharedBroadcast
 import org.hyperpods.connect.integration.HyperOsHeadphoneAdapter
 import org.hyperpods.connect.integration.miuiAncLevel
 import org.hyperpods.connect.integration.toIntegrationState
@@ -31,7 +30,7 @@ import org.hyperpods.connect.ui.state.HeadphoneUiStore
 import org.hyperpods.connect.utils.PodImageLoader
 import moe.chenxy.headphones.core.operation.FeatureCommand
 import org.hyperpods.connect.integration.isTwsForHyperOs
-import org.hyperpods.connect.ipc.HeadphoneActionContract
+import org.hyperpods.connect.ipc.ModuleConfigContract
 import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.integration.BatterySlotPresentation
 import java.lang.ref.WeakReference
@@ -40,7 +39,6 @@ import java.util.WeakHashMap
 @SuppressLint("MissingPermission")
 object SettingsHeadsetHook : HookContext() {
     private const val TAG = "HyperPodsConnect-Settings"
-    private const val SETTINGS_REFRESH_INTERVAL_MS = 3_000L
     private val batteryViews = WeakHashMap<Any, BluetoothDevice>()
     private val headsetFragments = WeakHashMap<Any, Boolean>()
     private var context: Context? = null
@@ -51,24 +49,6 @@ object SettingsHeadsetHook : HookContext() {
     private var proxyGetDeviceConfigCalls = 0
     private var proxyGetCommonConfigCalls = 0
     private val refreshHandler = Handler(Looper.getMainLooper())
-    private var refreshLoopStarted = false
-    private val refreshRunnable = object : Runnable {
-        override fun run() {
-            val state = HyperOsHeadphoneAdapter.state
-            val target = state.commandTarget()?.takeIf {
-                it.isValid && state.connected &&
-                    headsetFragments.keys.any { fragment -> state.supportsAddress(fragmentDevice(fragment)?.address) }
-            }
-            if (target != null) {
-                requestBluetoothStatus("settings-periodic", target)
-                refreshHandler.postDelayed(this, SETTINGS_REFRESH_INTERVAL_MS)
-            } else {
-                refreshLoopStarted = false
-                Log.d(TAG, "settings periodic refresh stopped: no active fragment")
-            }
-        }
-    }
-
     override fun onHook() {
         HyperOsHookContractResolver(this).install(
             HyperOsHookGroup.SETTINGS_HEADSET,
@@ -370,10 +350,8 @@ object SettingsHeadsetHook : HookContext() {
                 val ctx = args[1] as? Context
                 registerStatusReceiver(ctx)
                 Log.d(TAG, "Battery.<init> device=${device.describe()} isSupported=${isCurrentSupportedHeadset(device)} ctx=$ctx")
-                val target = HyperOsHeadphoneAdapter.ownedState(device.address)?.commandTarget()
-                    ?: return@hookConstructorAfter
                 batteryViews[instance ?: return@hookConstructorAfter] = device
-                requestBluetoothStatus("battery-init", target)
+                context?.let(HeadphoneSnapshotReceiver::requestSnapshot)
                 updateBatteryView(instance)
                 Log.d(TAG, "MiuiHeadsetBattery registered address=${device.address}")
             }
@@ -395,11 +373,8 @@ object SettingsHeadsetHook : HookContext() {
             hookAfter(findMethodByParamCount("com.android.settings.bluetooth.MiuiHeadsetFragment", "onCreateView", 3)) {
                 registerStatusReceiver(runCatching { getObjectField(instance, "mActivity") as? Context }.getOrNull())
                 Log.d(TAG, "Fragment.onCreateView after ${fragmentDebug(instance)} isSupported=${isSupportedFragment(instance)}")
-                val target = HyperOsHeadphoneAdapter.ownedState(fragmentDevice(instance)?.address)?.commandTarget()
-                    ?: return@hookAfter
                 instance?.let { headsetFragments[it] = true }
-                requestBluetoothStatus("fragment-create", target)
-                startPeriodicRefresh()
+                context?.let(HeadphoneSnapshotReceiver::requestSnapshot)
                 injectFragmentStatus(instance)
             }
         }.onFailure { Log.w(TAG, "hook MiuiHeadsetFragment.onCreateView skipped", it) }
@@ -407,11 +382,8 @@ object SettingsHeadsetHook : HookContext() {
         runCatching {
             hookAfter(findMethodByParamCount("com.android.settings.bluetooth.MiuiHeadsetFragment", "onServiceConnected", 0)) {
                 Log.d(TAG, "Fragment.onServiceConnected after ${fragmentDebug(instance)} isSupported=${isSupportedFragment(instance)}")
-                val target = HyperOsHeadphoneAdapter.ownedState(fragmentDevice(instance)?.address)?.commandTarget()
-                    ?: return@hookAfter
                 instance?.let { headsetFragments[it] = true }
-                requestBluetoothStatus("service-connected", target)
-                startPeriodicRefresh()
+                context?.let(HeadphoneSnapshotReceiver::requestSnapshot)
                 injectFragmentStatus(instance)
             }
         }.onFailure { Log.w(TAG, "hook MiuiHeadsetFragment.onServiceConnected skipped", it) }
@@ -471,12 +443,12 @@ object SettingsHeadsetHook : HookContext() {
         context = ctx.applicationContext ?: ctx
         HeadphoneSnapshotReceiver.register(context ?: ctx)
         val filter = IntentFilter().apply {
-            addAction(HeadphoneActionContract.ACTION_CONFIG_CHANGED)
+            addAction(ModuleConfigContract.ACTION_CONFIG_CHANGED)
         }
         context?.registerReceiver(object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (!isSentFrom(IpcSenderPolicy.moduleOnly)) return
-                if (intent?.action != HeadphoneActionContract.ACTION_CONFIG_CHANGED) return
+                if (intent?.action != ModuleConfigContract.ACTION_CONFIG_CHANGED) return
                 refreshConfig()
                 updateFragments()
             }
@@ -491,26 +463,7 @@ object SettingsHeadsetHook : HookContext() {
         }
         receiverRegistered = true
         context?.let(HeadphoneSnapshotReceiver::requestSnapshot)
-        requestBluetoothStatus("receiver-register")
         Log.d(TAG, "registered status receiver context=$context")
-    }
-
-    private fun requestBluetoothStatus(reason: String, target: HeadphoneCommandTarget? = null) {
-        val ctx = context ?: return
-        ctx.sendIdentitySharedBroadcast(Intent(HeadphoneActionContract.ACTION_HEADPHONE_UI_INIT).apply {
-            setPackage("com.android.bluetooth")
-            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-        })
-        target?.let { HyperOsHeadphoneAdapter.execute(ctx, it, FeatureCommand.RefreshAll) }
-        Log.d(TAG, "requested bluetooth status reason=$reason")
-    }
-
-    private fun startPeriodicRefresh() {
-        if (refreshLoopStarted) return
-        refreshLoopStarted = true
-        refreshHandler.removeCallbacks(refreshRunnable)
-        refreshHandler.postDelayed(refreshRunnable, SETTINGS_REFRESH_INTERVAL_MS)
-        Log.d(TAG, "settings periodic refresh started")
     }
 
     private fun updateBatteryViews() {

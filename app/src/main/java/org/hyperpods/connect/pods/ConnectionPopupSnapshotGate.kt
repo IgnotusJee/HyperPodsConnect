@@ -10,7 +10,7 @@ fun connectionPopupSnapshotDecision(
     currentlyShown: Boolean,
     expectedHost: String?,
     expectedGeneration: Long,
-    expectedEmittedAtMillis: Long,
+    expectedRevision: Long,
     expectedDeviceId: String?,
     expectedAddress: String?,
     state: HeadphonePresentationState,
@@ -18,25 +18,14 @@ fun connectionPopupSnapshotDecision(
     if (!connectionEdgePopup) return ConnectionPopupSnapshotDecision.UPDATE
     val matches =
         !expectedHost.isNullOrBlank() && state.hostInstanceId == expectedHost &&
-            state.connected &&
+            state.connected && state.ownershipVerified &&
             state.generationId == expectedGeneration &&
-            state.emittedAtMillis >= expectedEmittedAtMillis &&
+            state.snapshotRevision >= expectedRevision &&
             state.deviceId == expectedDeviceId &&
             state.supportsAddress(expectedAddress)
-    if (matches) return ConnectionPopupSnapshotDecision.UPDATE
-    if (!currentlyShown) return ConnectionPopupSnapshotDecision.WAIT
-
-    val targetInvalidated =
-        !state.connected || state.hostInstanceId != expectedHost ||
-            state.generationId != expectedGeneration ||
-            state.deviceId != expectedDeviceId ||
-            (
-                state.emittedAtMillis >= expectedEmittedAtMillis &&
-                    !state.supportsAddress(expectedAddress)
-                )
-    return if (targetInvalidated) {
-        ConnectionPopupSnapshotDecision.DISMISS
-    } else {
-        ConnectionPopupSnapshotDecision.WAIT
+    return when {
+        matches -> ConnectionPopupSnapshotDecision.UPDATE
+        currentlyShown -> ConnectionPopupSnapshotDecision.DISMISS
+        else -> ConnectionPopupSnapshotDecision.WAIT
     }
 }

@@ -25,6 +25,8 @@ data class HeadphonePresentationState(
     val deviceId: String? = null,
     val generationId: Long = -1L,
     val emittedAtMillis: Long = -1L,
+    val snapshotRevision: Long = -1L,
+    val ownershipVerified: Boolean = false,
     val address: String? = null,
     val memberAddresses: Set<String> = emptySet(),
     val title: String = "",
@@ -63,6 +65,8 @@ fun HeadphoneUiState.toPresentationState(): HeadphonePresentationState {
         deviceId = deviceId,
         generationId = generationId,
         emittedAtMillis = emittedAtMillis,
+        snapshotRevision = snapshotRevision,
+        ownershipVerified = ownershipVerified,
         address = address,
         memberAddresses = memberAddresses,
         title = title,
@@ -82,3 +86,14 @@ fun HeadphoneUiState.toPresentationState(): HeadphonePresentationState {
 
 private fun String.toPresentationBatterySlot(): PresentationBatterySlot? =
     runCatching { PresentationBatterySlot.valueOf(this) }.getOrNull()
+
+fun HeadphonePresentationState.toBatteryPresentation(): HeadphoneBatteryPresentation {
+    fun battery(slot: PresentationBatterySlot) = batteries[slot]?.let {
+        BatterySlotPresentation(it.level, it.charging, true)
+    }
+    return HeadphoneBatteryPresentation(
+        left = battery(PresentationBatterySlot.LEFT) ?: battery(PresentationBatterySlot.SINGLE),
+        right = battery(PresentationBatterySlot.RIGHT),
+        case = battery(PresentationBatterySlot.CASE),
+    )
+}

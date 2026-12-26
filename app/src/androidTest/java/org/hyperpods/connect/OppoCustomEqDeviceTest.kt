@@ -12,10 +12,11 @@ import java.util.concurrent.TimeUnit
 import org.hyperpods.connect.ipc.EqualizerCurvePayload
 import org.hyperpods.connect.ipc.commandTarget
 import org.hyperpods.connect.ipc.HeadphoneIpcContract
+import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.ipc.HeadphoneSnapshotPayload
 import org.hyperpods.connect.ipc.IpcCommandPayload
 import org.hyperpods.connect.ipc.sendIdentitySharedBroadcast
-import org.hyperpods.connect.ipc.HeadphoneActionContract
+import org.hyperpods.connect.ipc.RfcommDiagnosticsContract
 import moe.chenxy.headphones.protocol.oppo.feature.equalizer.OppoCustomEqualizerFeature
 import moe.chenxy.headphones.protocol.oppo.feature.equalizer.OppoCustomEqualizerSlot
 import org.junit.Assert.assertEquals
@@ -92,8 +93,9 @@ class OppoCustomEqDeviceTest {
                 "OPPO_CUSTOM_EQ_PHASE initial ids=$initialCustomIds " +
                     "selected=$originalPresetId interrupted=$interruptedId",
             )
-            sendLegacy(context, HeadphoneActionContract.ACTION_RFCOMM_DEBUG_UNLOCK) {
-                putExtra(HeadphoneActionContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN, sessionToken)
+            sendDiagnostics(context, RfcommDiagnosticsContract.ACTION_RFCOMM_DEBUG_UNLOCK) {
+                initial.commandTarget().writeTo(this)
+                putExtra(RfcommDiagnosticsContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN, sessionToken)
             }
             rawUnlocked = true
             println("OPPO_CUSTOM_EQ_PHASE raw-unlock-requested")
@@ -232,6 +234,7 @@ class OppoCustomEqDeviceTest {
                     sendRawForReadback(
                         context,
                         sessionToken,
+                        requireNotNull(target).commandTarget(),
                         requireNotNull(OppoCustomEqualizerFeature.delete(slot)),
                     )
                     Thread.sleep(1_000)
@@ -262,8 +265,8 @@ class OppoCustomEqDeviceTest {
                 }
             }
             if (rawUnlocked) {
-                sendLegacy(context, HeadphoneActionContract.ACTION_RFCOMM_DEBUG_LOCK) {
-                    putExtra(HeadphoneActionContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN, sessionToken)
+                sendDiagnostics(context, RfcommDiagnosticsContract.ACTION_RFCOMM_DEBUG_LOCK) {
+                    putExtra(RfcommDiagnosticsContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN, sessionToken)
                 }
             }
             context.unregisterReceiver(snapshotReceiver)
@@ -278,7 +281,8 @@ class OppoCustomEqDeviceTest {
         val snapshotReceiver = snapshotReceiver(snapshots)
         val logReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                if (intent?.action != HeadphoneActionContract.ACTION_RFCOMM_LOG) return
+                if (getSentFromPackage() != HeadphoneIpcContract.BLUETOOTH_HOST_PACKAGE ||
+                    intent?.action != RfcommDiagnosticsContract.ACTION_RFCOMM_LOG) return
                 logs.offer(
                     "${intent.getStringExtra("tag")}: ${intent.getStringExtra("message")}",
                 )
@@ -291,12 +295,12 @@ class OppoCustomEqDeviceTest {
         )
         context.registerReceiver(
             logReceiver,
-            IntentFilter(HeadphoneActionContract.ACTION_RFCOMM_LOG),
+            IntentFilter(RfcommDiagnosticsContract.ACTION_RFCOMM_LOG),
             Context.RECEIVER_EXPORTED,
         )
         try {
             context.sendIdentitySharedBroadcast(
-                Intent(HeadphoneActionContract.ACTION_RFCOMM_LOG_CONNECT).apply {
+                Intent(RfcommDiagnosticsContract.ACTION_RFCOMM_LOG_CONNECT).apply {
                     setPackage(HeadphoneIpcContract.BLUETOOTH_HOST_PACKAGE)
                 },
             )
@@ -325,7 +329,7 @@ class OppoCustomEqDeviceTest {
             }
         } finally {
             context.sendIdentitySharedBroadcast(
-                Intent(HeadphoneActionContract.ACTION_RFCOMM_LOG_DISCONNECT).apply {
+                Intent(RfcommDiagnosticsContract.ACTION_RFCOMM_LOG_DISCONNECT).apply {
                     setPackage(HeadphoneIpcContract.BLUETOOTH_HOST_PACKAGE)
                 },
             )
@@ -868,7 +872,8 @@ class OppoCustomEqDeviceTest {
     private fun rfcommLogReceiver(logs: LinkedBlockingQueue<String>) =
         object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                if (intent?.action != HeadphoneActionContract.ACTION_RFCOMM_LOG) return
+                if (getSentFromPackage() != HeadphoneIpcContract.BLUETOOTH_HOST_PACKAGE ||
+                    intent?.action != RfcommDiagnosticsContract.ACTION_RFCOMM_LOG) return
                 logs.offer("${intent.getStringExtra("tag")}: ${intent.getStringExtra("message")}")
             }
         }
@@ -876,15 +881,17 @@ class OppoCustomEqDeviceTest {
     private fun sendRawForReadback(
         context: Context,
         sessionToken: String,
+        target: HeadphoneCommandTarget,
         frame: ByteArray,
     ) {
         println(
             "OPPO_CUSTOM_EQ_RAW_TX " +
                 frame.joinToString("") { "%02X".format(it.toInt() and 0xFF) },
         )
-        sendLegacy(context, HeadphoneActionContract.ACTION_RFCOMM_DEBUG_SEND) {
+        sendDiagnostics(context, RfcommDiagnosticsContract.ACTION_RFCOMM_DEBUG_SEND) {
+            target.writeTo(this)
             putExtra("hex", frame.joinToString("") { "%02X".format(it.toInt() and 0xFF) })
-            putExtra(HeadphoneActionContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN, sessionToken)
+            putExtra(RfcommDiagnosticsContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN, sessionToken)
         }
         // Raw debug writes deliberately do not participate in the session waiter. The subsequent
         // typed 0x0122 refresh is the authoritative device acknowledgement and state confirmation.
@@ -913,7 +920,7 @@ class OppoCustomEqDeviceTest {
         )
     }
 
-    private inline fun sendLegacy(
+    private inline fun sendDiagnostics(
         context: Context,
         action: String,
         configure: Intent.() -> Unit = {},

@@ -35,6 +35,7 @@ class MiLinkPhase1ContractTest {
     fun `37 percent battery returns operation success and signals property four only for exact owner`() {
         val state = HeadphoneUiState(
             hostInstanceId = "host", deviceId = "device", generationId = 1, vendorId = "SONY",
+            ownershipVerified = true,
             address = "AA:BB:CC:DD:EE:FF", connection = UiConnectionState.CONNECTED,
             batteries = mapOf("SINGLE" to BatteryPayload("SINGLE", 37, false)),
         )

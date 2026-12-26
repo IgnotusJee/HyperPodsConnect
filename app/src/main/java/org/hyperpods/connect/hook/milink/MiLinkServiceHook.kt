@@ -17,7 +17,6 @@ import org.hyperpods.connect.BuildConfig
 import org.hyperpods.connect.ipc.HeadphoneSnapshotReceiver
 import org.hyperpods.connect.ipc.IpcSenderPolicy
 import org.hyperpods.connect.ipc.isSentFrom
-import org.hyperpods.connect.ipc.sendIdentitySharedBroadcast
 import org.hyperpods.connect.integration.HyperOsHeadphoneAdapter
 import org.hyperpods.connect.integration.integrationAncFromMiLinkRuntime
 import org.hyperpods.connect.integration.isTwsForHyperOs
@@ -35,7 +34,7 @@ import org.hyperpods.connect.hook.callMethod
 import org.hyperpods.connect.hook.getObjectField
 import org.hyperpods.connect.hook.setObjectField
 import moe.chenxy.headphones.core.feature.FeatureId
-import org.hyperpods.connect.ipc.HeadphoneActionContract
+import org.hyperpods.connect.ipc.ModuleConfigContract
 import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.ui.state.HeadphoneUiState
 import org.hyperpods.connect.hook.optionalRomMember
@@ -358,12 +357,15 @@ object MiLinkServiceHook : HookContext() {
         context = ctx.applicationContext ?: ctx
         HeadphoneSnapshotReceiver.register(context ?: ctx)
         val filter = IntentFilter().apply {
-            addAction(HeadphoneActionContract.ACTION_CONFIG_CHANGED)
+            addAction(ModuleConfigContract.ACTION_CONFIG_CHANGED)
         }
         context?.registerReceiver(object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (!isSentFrom(IpcSenderPolicy.moduleOnly)) return
-                if (intent?.action == HeadphoneActionContract.ACTION_CONFIG_CHANGED) refreshConfig()
+                if (intent?.action == ModuleConfigContract.ACTION_CONFIG_CHANGED) {
+                    refreshConfig()
+                    cardHook.refresh()
+                }
             }
         }, filter, Context.RECEIVER_EXPORTED)
         stateScope.launch {
@@ -387,10 +389,6 @@ object MiLinkServiceHook : HookContext() {
         }
         receiverRegistered = true
         context?.let(HeadphoneSnapshotReceiver::requestSnapshot)
-        context?.sendIdentitySharedBroadcast(Intent(HeadphoneActionContract.ACTION_HEADPHONE_UI_INIT).apply {
-            setPackage("com.android.bluetooth")
-            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-        })
     }
 
     private fun miLinkDeviceId(state: HeadphoneUiState): String =
@@ -499,7 +497,6 @@ object MiLinkServiceHook : HookContext() {
     private const val EXTRA_FORCE_MODULE_POPUP = "org.hyperpods.connect.extra.FORCE_MODULE_POPUP"
 }
 
-
 internal const val HEADSET_OPERATION_SUCCESS = 100
 
 internal fun headsetBatteryOperationStatus(
@@ -513,7 +510,6 @@ internal fun headsetBatteryOperationStatus(
     notify(4)
     return HEADSET_OPERATION_SUCCESS
 }
-
 
 internal fun projectMiLinkHeadsetInfo(
     instance: Any?,

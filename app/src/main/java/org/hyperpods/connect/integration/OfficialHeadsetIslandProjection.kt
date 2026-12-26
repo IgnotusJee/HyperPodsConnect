@@ -1,5 +1,6 @@
 package org.hyperpods.connect.integration
 
+import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.ui.state.HeadphoneUiState
 
 /** Values consumed by HyperOS' built-in headset island request. */
@@ -50,6 +51,9 @@ fun HeadphoneUiState.officialIslandEmissionToken(): String? {
     val normalizedAddress = address?.trim()?.uppercase() ?: return null
     return "$generationId:$normalizedAddress:${payload.wearState}"
 }
+
+internal fun HeadphoneUiState.matchesOfficialIslandSnapshot(target: HeadphoneCommandTarget, revision: Long): Boolean =
+    commandTarget() == target && snapshotRevision == revision
 
 /** Only connection readiness and real wear transitions should create a new official island. */
 fun shouldTriggerOfficialHeadsetIsland(

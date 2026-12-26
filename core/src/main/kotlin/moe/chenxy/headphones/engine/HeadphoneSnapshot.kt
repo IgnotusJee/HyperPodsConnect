@@ -22,6 +22,7 @@ data class HeadphoneSnapshot(
     val state: HeadphoneState = HeadphoneState(),
     val lastOperation: OperationEvent? = null,
     val emittedAtMillis: Long,
+    val snapshotRevision: Long = 0,
 ) {
     init {
         ExtensionPayloadLimits.validate(profile?.extensions.orEmpty(), state.extensions)

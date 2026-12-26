@@ -36,11 +36,9 @@ import moe.chenxy.headphones.core.feature.FeatureId
 import moe.chenxy.headphones.core.feature.NoiseControlMode
 import moe.chenxy.headphones.core.operation.FeatureCommand
 import org.hyperpods.connect.config.ConfigManager
-import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.ipc.HeadphoneCommandClient
 import org.hyperpods.connect.ipc.HeadphoneSnapshotReceiver
-import org.hyperpods.connect.ipc.sendIdentitySharedBroadcast
-import org.hyperpods.connect.integration.PresentationBatterySlot
+import org.hyperpods.connect.integration.toBatteryPresentation
 import org.hyperpods.connect.integration.toPresentationState
 import org.hyperpods.connect.integration.HyperOsOfficialIslandConfig
 import org.hyperpods.connect.pods.ConnectedPopupContract
@@ -52,8 +50,7 @@ import org.hyperpods.connect.ui.components.AncSwitch
 import org.hyperpods.connect.ui.components.PodStatus
 import org.hyperpods.connect.ui.state.HeadphoneUiStore
 import org.hyperpods.connect.integration.HeadphoneBatteryPresentation
-import org.hyperpods.connect.ipc.HeadphoneActionContract
-import org.hyperpods.connect.integration.BatterySlotPresentation
+
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Scaffold
@@ -66,6 +63,11 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.PressFeedbackType
 
 class PopupActivity : ComponentActivity() {
+    override fun onResume() {
+        super.onResume()
+        HeadphoneSnapshotReceiver.requestSnapshot(this)
+    }
+
     override fun attachBaseContext(newBase: Context) {
         AppLocale.rememberDeviceLocale(newBase)
         AppLocale.apply(newBase, newBase.getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE).getInt("app_language", AppLocale.SYSTEM))
@@ -82,7 +84,7 @@ class PopupActivity : ComponentActivity() {
         val connectionEdgePopup = intent.getBooleanExtra(ConnectedPopupContract.EXTRA_CONNECTION_EDGE_POPUP, false)
         val expectedHost = intent.getStringExtra(ConnectedPopupContract.EXTRA_EXPECTED_HOST)
         val expectedGeneration = intent.getLongExtra(ConnectedPopupContract.EXTRA_EXPECTED_GENERATION, -1L)
-        val expectedEmittedAtMillis = intent.getLongExtra(ConnectedPopupContract.EXTRA_EXPECTED_EMITTED_AT, -1L)
+        val expectedRevision = intent.getLongExtra(ConnectedPopupContract.EXTRA_EXPECTED_REVISION, -1L)
         val expectedDeviceId = intent.getStringExtra(ConnectedPopupContract.EXTRA_EXPECTED_DEVICE_ID)
         val expectedAddress = intent.getStringExtra(ConnectedPopupContract.EXTRA_EXPECTED_ADDRESS)
             ?: bluetoothDevice?.address
@@ -104,7 +106,7 @@ class PopupActivity : ComponentActivity() {
                     connectionEdgePopup = connectionEdgePopup,
                     expectedHost = expectedHost,
                     expectedGeneration = expectedGeneration,
-                    expectedEmittedAtMillis = expectedEmittedAtMillis,
+                    expectedRevision = expectedRevision,
                     expectedDeviceId = expectedDeviceId,
                     expectedAddress = expectedAddress,
                     onMore = {
@@ -170,7 +172,7 @@ private fun PopupContent(
     connectionEdgePopup: Boolean,
     expectedHost: String?,
     expectedGeneration: Long,
-    expectedEmittedAtMillis: Long,
+    expectedRevision: Long,
     expectedDeviceId: String?,
     expectedAddress: String?,
     onMore: () -> Unit,
@@ -180,9 +182,6 @@ private fun PopupContent(
     val context = LocalContext.current
     val showDialog = remember { mutableStateOf(false) }
     val headphoneUiState = HeadphoneUiStore.state.collectAsState().value
-    val displayedTarget = remember { mutableStateOf<HeadphoneCommandTarget?>(null) }
-    val currentTarget = headphoneUiState.takeIf { it.connected }?.commandTarget()?.takeIf { it.isValid }
-    val commandTarget = currentTarget?.takeIf { it == displayedTarget.value }
     val presentation = headphoneUiState.toPresentationState()
 
     val prefs = remember { context.getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE) }
@@ -194,63 +193,29 @@ private fun PopupContent(
         else -> systemDark
     }
 
-    val batteryParams = remember { mutableStateOf(HeadphoneBatteryPresentation()) }
-    val ancMode = remember { mutableStateOf(NoiseControlMode.OFF) }
-    val gameMode = remember { mutableStateOf(false) }
-    val transparencyVocalEnhancement = remember { mutableStateOf(false) }
-    val deviceName = remember { mutableStateOf("") }
+    val decision = connectionPopupSnapshotDecision(
+        connectionEdgePopup, showDialog.value, expectedHost, expectedGeneration,
+        expectedRevision, expectedDeviceId, expectedAddress, presentation,
+    )
+    val commandTarget = headphoneUiState.commandTarget()?.takeIf {
+        decision == ConnectionPopupSnapshotDecision.UPDATE &&
+            (expectedAddress == null || presentation.supportsAddress(expectedAddress))
+    }
     val noiseControl = presentation.feature(FeatureId.NOISE_CONTROL)
     val lowLatency = presentation.feature(FeatureId.LOW_LATENCY)
     val vocalEnhancement = presentation.feature(FeatureId.TRANSPARENCY_VOCAL_ENHANCEMENT)
-    LaunchedEffect(headphoneUiState) {
-        val state = headphoneUiState.toPresentationState()
-        when (
-            connectionPopupSnapshotDecision(
-                connectionEdgePopup = connectionEdgePopup,
-                currentlyShown = showDialog.value,
-                expectedHost = expectedHost,
-                expectedGeneration = expectedGeneration,
-                expectedEmittedAtMillis = expectedEmittedAtMillis,
-                expectedDeviceId = expectedDeviceId,
-                expectedAddress = expectedAddress,
-                state = state,
-            )
-        ) {
-            ConnectionPopupSnapshotDecision.WAIT -> return@LaunchedEffect
-            ConnectionPopupSnapshotDecision.DISMISS -> {
-                showDialog.value = false
-                return@LaunchedEffect
+    val batteryParams = presentation.toBatteryPresentation()
+    val ancMode = NoiseControlMode.entries.firstOrNull { it.name == noiseControl.value } ?: NoiseControlMode.OFF
+    val gameMode = lowLatency.value == "true"
+    val transparencyVocalEnhancement = vocalEnhancement.value == "true"
+    LaunchedEffect(decision, presentation.connected) {
+        when (decision) {
+            ConnectionPopupSnapshotDecision.WAIT -> Unit
+            ConnectionPopupSnapshotDecision.DISMISS -> showDialog.value = false
+            ConnectionPopupSnapshotDecision.UPDATE -> {
+                if (connectionEdgePopup || presentation.connected) showDialog.value = true
             }
-            ConnectionPopupSnapshotDecision.UPDATE -> Unit
         }
-        displayedTarget.value = currentTarget?.takeIf { expectedAddress == null || state.supportsAddress(expectedAddress) }
-        deviceName.value = state.title
-        showDialog.value = if (connectionEdgePopup) true else state.connected || showDialog.value
-        fun battery(component: PresentationBatterySlot): BatterySlotPresentation? = state.batteries[component]?.let {
-            BatterySlotPresentation(it.level, it.charging, true, 0)
-        }
-        batteryParams.value = HeadphoneBatteryPresentation(
-            left = battery(PresentationBatterySlot.LEFT) ?: battery(PresentationBatterySlot.SINGLE),
-            right = battery(PresentationBatterySlot.RIGHT),
-            case = battery(PresentationBatterySlot.CASE),
-        )
-        state.feature(FeatureId.NOISE_CONTROL).value?.let {
-            runCatching { NoiseControlMode.valueOf(it) }.getOrNull()
-                ?.let { mode -> ancMode.value = mode }
-        }
-        state.feature(FeatureId.LOW_LATENCY).value?.toBooleanStrictOrNull()
-            ?.let { gameMode.value = it }
-        state.feature(FeatureId.TRANSPARENCY_VOCAL_ENHANCEMENT)
-            .value?.toBooleanStrictOrNull()
-            ?.let { transparencyVocalEnhancement.value = it }
-    }
-
-    LaunchedEffect(Unit) {
-        HeadphoneSnapshotReceiver.requestSnapshot(context)
-        context.sendIdentitySharedBroadcast(Intent(HeadphoneActionContract.ACTION_HEADPHONE_UI_INIT).apply {
-            setPackage("com.android.bluetooth")
-            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-        })
     }
 
     // Manual opens retain the historical timeout fallback. An automatic connection popup must
@@ -259,7 +224,7 @@ private fun PopupContent(
         connectionEdgePopup,
         expectedHost,
         expectedGeneration,
-        expectedEmittedAtMillis,
+        expectedRevision,
         expectedDeviceId,
         expectedAddress,
     ) {
@@ -270,14 +235,6 @@ private fun PopupContent(
                 return@LaunchedEffect
             }
             showDialog.value = true
-        }
-    }
-
-    LaunchedEffect(commandTarget) {
-        val target = commandTarget ?: return@LaunchedEffect
-        while (true) {
-            delay(15_000)
-            HeadphoneCommandClient.execute(context, target, FeatureCommand.RefreshAll)
         }
     }
 
@@ -302,7 +259,7 @@ private fun PopupContent(
 
     Scaffold(containerColor = Color.Transparent) { _ ->
         OverlayDialog(
-            title = deviceName.value.ifEmpty { stringResource(R.string.app_name) },
+            title = presentation.title.ifEmpty { stringResource(R.string.app_name) },
             show = showDialog.value,
             backgroundColor = dialogBgColor,
             onDismissRequest = {
@@ -314,41 +271,41 @@ private fun PopupContent(
         ) {
             if (isLandscape) {
                 LandscapePopupBody(
-                    batteryParams = batteryParams.value,
-                    ancMode = ancMode.value,
-                    gameMode = gameMode.value,
-                    transparencyVocalEnhancement = transparencyVocalEnhancement.value,
+                    batteryParams = batteryParams,
+                    ancMode = ancMode,
+                    gameMode = gameMode,
+                    transparencyVocalEnhancement = transparencyVocalEnhancement,
                     onAncModeChange = ::setAncMode,
                     onGameModeChange = ::setGameMode,
                     onTransparencyVocalEnhancementChange = ::setTransparencyVocalEnhancement,
                     onMore = onMore,
                     onDone = { showDialog.value = false },
                     noiseControlVisible = noiseControl.visible,
-                    noiseControlWritable = noiseControl.writable,
+                    noiseControlWritable = noiseControl.writable && commandTarget != null,
                     availableNoiseControlModes = presentation.noiseControlModes,
                     lowLatencyVisible = lowLatency.visible,
-                    lowLatencyWritable = lowLatency.writable,
+                    lowLatencyWritable = lowLatency.writable && commandTarget != null,
                     vocalEnhancementVisible = vocalEnhancement.visible,
-                    vocalEnhancementWritable = vocalEnhancement.writable,
+                    vocalEnhancementWritable = vocalEnhancement.writable && commandTarget != null,
                 )
             } else {
                 PortraitPopupBody(
-                    batteryParams = batteryParams.value,
-                    ancMode = ancMode.value,
-                    gameMode = gameMode.value,
-                    transparencyVocalEnhancement = transparencyVocalEnhancement.value,
+                    batteryParams = batteryParams,
+                    ancMode = ancMode,
+                    gameMode = gameMode,
+                    transparencyVocalEnhancement = transparencyVocalEnhancement,
                     onAncModeChange = ::setAncMode,
                     onGameModeChange = ::setGameMode,
                     onTransparencyVocalEnhancementChange = ::setTransparencyVocalEnhancement,
                     onMore = onMore,
                     onDone = { showDialog.value = false },
                     noiseControlVisible = noiseControl.visible,
-                    noiseControlWritable = noiseControl.writable,
+                    noiseControlWritable = noiseControl.writable && commandTarget != null,
                     availableNoiseControlModes = presentation.noiseControlModes,
                     lowLatencyVisible = lowLatency.visible,
-                    lowLatencyWritable = lowLatency.writable,
+                    lowLatencyWritable = lowLatency.writable && commandTarget != null,
                     vocalEnhancementVisible = vocalEnhancement.visible,
-                    vocalEnhancementWritable = vocalEnhancement.writable,
+                    vocalEnhancementWritable = vocalEnhancement.writable && commandTarget != null,
                 )
             }
         }

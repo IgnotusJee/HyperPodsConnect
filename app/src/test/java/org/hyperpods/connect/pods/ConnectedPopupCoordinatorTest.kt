@@ -20,6 +20,8 @@ class ConnectedPopupCoordinatorTest {
         assertEquals(12L, candidate?.generationId)
         assertEquals("AA:BB:CC:DD:EE:FF", candidate?.address)
         assertEquals("device-id", candidate?.deviceId)
+        assertEquals("host", candidate?.hostInstanceId)
+        assertEquals(31L, candidate?.snapshotRevision)
     }
 
     @Test
@@ -70,5 +72,7 @@ class ConnectedPopupCoordinatorTest {
         deviceId,
         batteryLevels,
         nowMs,
+        snapshotRevision = 31,
+        hostInstanceId = "host",
     )
 }

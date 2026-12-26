@@ -49,6 +49,7 @@ class HeadphoneSessionManager(
     private val delayForReconnect: suspend (Long) -> Unit = { delay(it) },
 ) : SessionRuntimeHost {
     private val lock = Any()
+    private var snapshotRevision = 0L
     private val _snapshot = MutableStateFlow<HeadphoneSnapshot?>(null)
     override val snapshot: StateFlow<HeadphoneSnapshot?> = _snapshot.asStateFlow()
     private val _operations = MutableSharedFlow<OperationEvent>(extraBufferCapacity = 32)
@@ -110,6 +111,7 @@ class HeadphoneSessionManager(
                             DisconnectCause.PROTOCOL_ERROR, "no driver matched candidate",
                         ),
                         emittedAtMillis = clock(),
+                        snapshotRevision = ++snapshotRevision,
                     )
                 }
                 return null
@@ -160,6 +162,7 @@ class HeadphoneSessionManager(
             generationId = owner.generation,
             connection = SessionState.Detecting(owner.deviceId, owner.generation),
             emittedAtMillis = clock(),
+            snapshotRevision = ++snapshotRevision,
         )
         return owner
     }
@@ -191,6 +194,7 @@ class HeadphoneSessionManager(
         val (owner, work) = admit(target) { _, session -> session.refresh(featureIds) } ?: return
         try {
             work.await()
+            owner.session?.let { updateState(owner, it) }
         } catch (error: CancellationException) {
             currentCoroutineContext().ensureActive()
             if (isCurrent(owner)) throw error
@@ -203,10 +207,19 @@ class HeadphoneSessionManager(
         target: SessionTarget,
         command: FeatureCommand,
         requestId: RequestId?,
+    ): OperationResult = execute(target, command, requestId, expectedRevision = null)
+
+    suspend fun execute(
+        target: SessionTarget,
+        command: FeatureCommand,
+        requestId: RequestId?,
+        expectedRevision: Long?,
     ): OperationResult {
         val id = requestId ?: RequestId("engine-${UUID.randomUUID()}")
         val (owner, work) = admit(target) { owner, session ->
-            when (command) {
+            if (expectedRevision != null && _snapshot.value?.snapshotRevision != expectedRevision) {
+                OperationResult.failed(id, FailureReason.CANCELLED)
+            } else when (command) {
                 FeatureCommand.RefreshAll -> {
                     session.refresh()
                     OperationResult(id, OperationPhase.REFRESH_COMPLETED)
@@ -232,8 +245,11 @@ class HeadphoneSessionManager(
             })
         return try {
             val result = work.await()
-            if (isCurrent(owner)) result.copy(requestId = id)
-            else OperationResult.failed(id, FailureReason.GENERATION_INVALIDATED)
+            synchronized(lock) {
+                if (active !== owner) return@synchronized OperationResult.failed(id, FailureReason.GENERATION_INVALIDATED)
+                owner.session?.let { updateState(owner, it) }
+                result.copy(requestId = id)
+            }
         } catch (_: CancellationException) {
             if (isCurrent(owner)) OperationResult(id, OperationPhase.CANCELLED, FailureReason.CANCELLED)
             else OperationResult.failed(id, FailureReason.GENERATION_INVALIDATED)
@@ -278,8 +294,11 @@ class HeadphoneSessionManager(
         owner to work
     }
 
-    override suspend fun disconnect(cause: DisconnectCause) {
+    override suspend fun disconnect(cause: DisconnectCause) = disconnect(cause, null)
+
+    suspend fun disconnect(cause: DisconnectCause, target: SessionTarget?) {
         val pending = synchronized(lock) {
+            if (target != null && (active?.deviceId != target.deviceId || active?.generation != target.generationId)) return
             lastSelection = ++selectionCounter
             retire(cause)
             _snapshot.value?.let { previous ->
@@ -287,7 +306,8 @@ class HeadphoneSessionManager(
                     connection = SessionState.Idle(previous.deviceId, previous.generationId),
                     state = previous.state.markAllStale(),
                     lastOperation = null,
-                    emittedAtMillis = nextEmissionMillis(previous),
+                    emittedAtMillis = clock(),
+                    snapshotRevision = ++snapshotRevision,
                 )
             }
             closing
@@ -333,12 +353,8 @@ class HeadphoneSessionManager(
             }
         }
         owner.collectors += scope.launch(start = CoroutineStart.LAZY) {
-            combine(session.profile, session.state, ::Pair).collect { (profile, state) ->
-                update(owner) {
-                    val extensions = ExtensionPayloadLimits.fitSnapshotValues(profile?.extensions.orEmpty(), state.extensions)
-                    val boundedState = if (extensions === state.extensions) state else state.copy(extensions = extensions)
-                    it.copy(profile = profile, state = boundedState)
-                }
+            combine(session.profile, session.state, ::Pair).collect {
+                updateState(owner, session)
             }
         }
         owner.collectors += scope.launch(start = CoroutineStart.LAZY) {
@@ -377,16 +393,25 @@ class HeadphoneSessionManager(
         return owner.retry
     }
 
+    private fun updateState(owner: Owner, session: HeadphoneSession) {
+        update(owner) { current ->
+            val profile = session.profile.value
+            val state = session.state.value
+            val extensions = ExtensionPayloadLimits.fitSnapshotValues(profile?.extensions.orEmpty(), state.extensions)
+            current.copy(profile = profile, state = if (extensions === state.extensions) state else state.copy(extensions = extensions))
+        }
+    }
+
     private fun update(owner: Owner, transform: (HeadphoneSnapshot) -> HeadphoneSnapshot) {
         synchronized(lock) {
             if (active !== owner) return
             val current = _snapshot.value ?: return
-            _snapshot.value = transform(current).copy(emittedAtMillis = nextEmissionMillis(current))
+            val next = transform(current)
+            if (next != current) {
+                _snapshot.value = next.copy(emittedAtMillis = clock(), snapshotRevision = ++snapshotRevision)
+            }
         }
     }
-
-    private fun nextEmissionMillis(current: HeadphoneSnapshot): Long =
-        maxOf(clock(), current.emittedAtMillis + 1)
 
     private fun isCurrent(owner: Owner): Boolean = synchronized(lock) { active === owner }
 

@@ -312,13 +312,13 @@ class HeadphoneSessionManagerTest {
         val manager = manager(provider, clock = { 1_000L })
         manager.connect(candidate("11:22:33:44:55:66"), unusedFactory)
         runCurrent()
-        val beforeOperation = manager.snapshot.value!!.emittedAtMillis
+        val beforeOperation = manager.snapshot.value!!.snapshotRevision
 
         provider.sessions.single().emitOperation("write-same-millisecond")
         runCurrent()
 
         val afterOperation = manager.snapshot.value!!
-        assertTrue(afterOperation.emittedAtMillis > beforeOperation)
+        assertTrue(afterOperation.snapshotRevision > beforeOperation)
         assertEquals("write-same-millisecond", afterOperation.lastOperation?.requestId?.value)
     }
 

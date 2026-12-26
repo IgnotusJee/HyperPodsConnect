@@ -4,7 +4,7 @@ import android.content.Context
 import android.content.Intent
 import org.hyperpods.connect.BuildConfig
 import org.hyperpods.connect.ipc.sendIdentitySharedBroadcast
-import org.hyperpods.connect.ipc.HeadphoneActionContract
+import org.hyperpods.connect.ipc.RfcommDiagnosticsContract
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -62,7 +62,7 @@ object RfcommLog {
     }
 
     private fun Context.sendRfcommLog(entry: Entry) {
-        Intent(HeadphoneActionContract.ACTION_RFCOMM_LOG).apply {
+        Intent(RfcommDiagnosticsContract.ACTION_RFCOMM_LOG).apply {
             setPackage(BuildConfig.APPLICATION_ID)
             putExtra("level", entry.level)
             putExtra("tag", entry.tag)

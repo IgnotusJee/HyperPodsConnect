@@ -88,7 +88,7 @@ class Phase5ArchitectureTest {
 
         assertFalse(receiver!!.contains("publishLegacy"))
         assertFalse(receiver.contains("legacyIntents"))
-        assertFalse(receiver.contains("HeadphoneActionContract"))
+        assertTrue(receiver.contains("HeadphoneUiStore.store.receive(snapshot, requestId"))
     }
 
     @Test
@@ -290,7 +290,7 @@ class Phase5ArchitectureTest {
         assertTrue(coordinator!!.contains("handledKey = key"))
         assertTrue(coordinator.contains("batteryLevels.none { it in 1..100 }"))
         assertTrue(snapshotGate!!.contains("state.generationId == expectedGeneration"))
-        assertTrue(snapshotGate.contains("state.emittedAtMillis >= expectedEmittedAtMillis"))
+        assertTrue(snapshotGate.contains("state.snapshotRevision >= expectedRevision"))
         assertTrue(snapshotGate.contains("state.deviceId == expectedDeviceId"))
         assertTrue(snapshotGate.contains("state.supportsAddress(expectedAddress)"))
         assertTrue(snapshotGate.contains("ConnectionPopupSnapshotDecision.DISMISS"))

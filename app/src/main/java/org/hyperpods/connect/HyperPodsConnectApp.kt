@@ -8,6 +8,8 @@ import io.github.libxposed.service.XposedServiceHelper
 import java.util.concurrent.CopyOnWriteArraySet
 import org.hyperpods.connect.config.ConfigManager
 import org.hyperpods.connect.ipc.HeadphoneSnapshotReceiver
+import org.hyperpods.connect.ipc.ModuleConfigContract
+import org.hyperpods.connect.ipc.HeadphoneIpcContract
 import org.hyperpods.connect.runtime.bluetoothprocess.driver.DefaultDriverCatalog
 
 class HyperPodsConnectApp : Application(), XposedServiceHelper.OnServiceListener {
@@ -25,6 +27,12 @@ class HyperPodsConnectApp : Application(), XposedServiceHelper.OnServiceListener
                 service.getRemotePreferences(ConfigManager.PREFS_NAME)
             }
         }.onFailure { Log.w(TAG, "Unable to migrate driver preferences", it) }
+        runCatching {
+            val prefs = getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE)
+            if (ConfigManager.syncAutoLowLatency(prefs, service.getRemotePreferences(ConfigManager.PREFS_NAME))) {
+                ModuleConfigContract.invalidate(this, HeadphoneIpcContract.BLUETOOTH_HOST_PACKAGE)
+            }
+        }.onFailure { Log.w(TAG, "Unable to synchronize automatic low latency", it) }
         xposedService = service
         notifyListeners(service)
     }

@@ -21,6 +21,7 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35], manifest = Config.NONE, application = Application::class)
 class HeadphoneCommandIntentTest {
     private val state = HeadphoneUiState(
+        ownershipVerified = true,
         hostInstanceId = "host-A", deviceId = "device-A", generationId = 1, vendorId = "OPPO",
         connection = UiConnectionState.CONNECTED,
     )
@@ -65,10 +66,7 @@ class HeadphoneCommandIntentTest {
     }
 
     private fun ancToken(target: HeadphoneCommandTarget): PendingIntent {
-        val intent = Intent(HeadphoneActionContract.ACTION_CYCLE_ANC)
-            .setPackage(HeadphoneIpcContract.BLUETOOTH_HOST_PACKAGE)
-            .setIdentifier(target.intentIdentifier())
-        target.writeTo(intent)
+        val intent = NotificationActionContract.cycleAncIntent(target)
         return PendingIntent.getBroadcast(
             RuntimeEnvironment.getApplication(), 1, intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,

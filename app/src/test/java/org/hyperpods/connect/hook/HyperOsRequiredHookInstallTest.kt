@@ -1,5 +1,6 @@
 package org.hyperpods.connect.hook
 
+import org.hyperpods.connect.ui.state.acceptFixture
 import android.app.Application
 import com.miui.circulate.api.protocol.headset.HeadsetServiceController
 import com.miui.circulate.api.service.CirculateServiceInfo
@@ -133,7 +134,7 @@ class HyperOsRequiredHookInstallTest {
 
         try {
             for ((index, access) in listOf("absent", "getter-only", "writable").withIndex()) {
-                assertTrue(HeadphoneUiStore.accept(HeadphoneSnapshotPayload(
+                assertTrue(HeadphoneUiStore.acceptFixture(HeadphoneSnapshotPayload(
                     hostInstanceId = "host", deviceId = "device", generationId = index + 1L,
                     vendorId = "SONY", primaryAddress = target, deviceName = "Device",
                     connection = IpcConnectionState.READY, protocolReady = true, transport = "CLASSIC_SPP",
@@ -142,7 +143,7 @@ class HyperOsRequiredHookInstallTest {
                         CapabilityPayload("SPATIAL_AUDIO", true, access == "writable", "VERIFIED", true,
                             listOf("OFF", "FIXED", "HEAD_TRACKING")),
                     ),
-                    operation = null, emittedAtMillis = 1,
+                    operation = null, emittedAtMillis = 1, snapshotRevision = index + 1L,
                 )))
                 for (mode in 0..2) {
                     val allowed = access == "writable" && mode != 2

@@ -30,7 +30,7 @@ class Phase6ArchitectureTest {
         assertTrue(main.contains("HeadphoneCommandClient.execute"))
         assertTrue(main.contains("FeatureCommand.SetEqualizerPreset"))
         assertFalse(main.contains("detectDeviceCapabilities("))
-        assertFalse(main.contains("HeadphoneActionContract.ACTION_ANC_SELECT"))
+        assertFalse(main.contains("ACTION_ANC_SELECT"))
         assertFalse(main.contains("\"oppo:"))
     }
 
@@ -73,7 +73,7 @@ class Phase6ArchitectureTest {
             assumeTrue(value != null)
             assertTrue(value!!.contains("HyperOsHeadphoneAdapter"))
             assertFalse(value.contains("knownOppoAddresses"))
-            assertFalse(value.contains("Intent(HeadphoneActionContract.ACTION_ANC_SELECT)"))
+            assertFalse(value.contains("Intent(ACTION_ANC_SELECT)"))
         }
     }
 
@@ -96,14 +96,11 @@ class Phase6ArchitectureTest {
     @Test
     fun `fresh app identity owns the internal action contract`() {
         val build = source("app/build.gradle.kts")
-        val contract = source(
-            "src/main/java/org/hyperpods/connect/ipc/HeadphoneActionContract.kt",
-        )
+        val contract = listOf("NotificationActionContract", "ModuleConfigContract", "RfcommDiagnosticsContract")
+            .joinToString("\n") { checkNotNull(source("src/main/java/org/hyperpods/connect/ipc/$it.kt")) }
         assumeTrue(build != null)
-        assumeTrue(contract != null)
-
         assertTrue(build!!.contains("applicationId = \"org.hyperpods.connect\""))
-        assertTrue(contract!!.contains("org.hyperpods.connect.action.ui_init"))
+        assertTrue(contract.contains("org.hyperpods.connect.action.rfcomm_lock_on_ui_close"))
         assertFalse(contract.contains("ACTION_ANC_SELECT"))
         assertFalse(contract.contains("ACTION_GAME_MODE_SET"))
         assertFalse(contract.contains("ACTION_EQ_PRESET_SET"))
@@ -114,13 +111,9 @@ class Phase6ArchitectureTest {
             .toSet()
         assertEquals(
             setOf(
-                "ACTION_HEADPHONE_UI_INIT",
-                "ACTION_HEADPHONE_UI_CLOSED",
-                "ACTION_MODULE_BLUETOOTH_SERVICE_ALIVE",
-                "ACTION_CONNECT_POD_REQUEST",
-                "ACTION_DISCONNECT_POD_REQUEST",
+                "ACTION_LOCK_ON_UI_CLOSE",
                 "ACTION_CYCLE_ANC",
-                "ACTION_AUTO_GAME_MODE_CHANGED",
+                "ACTION_NOTIFICATION_TAP",
                 "ACTION_RFCOMM_LOG_CONNECT",
                 "ACTION_RFCOMM_LOG_DISCONNECT",
                 "ACTION_RFCOMM_LOG_CLEAR",

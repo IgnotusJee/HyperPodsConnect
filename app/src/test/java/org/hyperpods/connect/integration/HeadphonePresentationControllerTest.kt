@@ -64,7 +64,7 @@ class HeadphonePresentationControllerTest {
             allowConnectedPresentation: Boolean,
         ) = Unit
 
-        override fun onWearingChanged(previous: HeadphoneState, current: HeadphoneState) = Unit
+        override fun onWearingChanged(previous: HeadphoneState, snapshot: HeadphoneSnapshot) = Unit
 
         override fun onReady(snapshot: HeadphoneSnapshot, enteringReady: Boolean) {
             readyEdges += enteringReady

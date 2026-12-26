@@ -105,6 +105,9 @@ class HeadphoneSessionCoordinatorArchitectureTest {
             "miuiRefreshPayload(",
             "legacyNoiseMode(",
             "mergeWearStatus(",
+            "currentTopology",
+            "currentHeadphoneBatteryPresentation",
+            "private var canCycleNoiseControl",
         ).forEach { removed ->
             assertFalse("dead integration branch returned: $removed", source!!.contains(removed))
         }

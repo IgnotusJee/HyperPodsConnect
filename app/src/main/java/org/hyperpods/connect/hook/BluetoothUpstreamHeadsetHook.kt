@@ -34,12 +34,13 @@ import org.hyperpods.connect.integration.ConnectionPresentationGate
 import org.hyperpods.connect.integration.connectionPresentationKey
 import org.hyperpods.connect.integration.isOfficialHeadsetReadyEdge
 import org.hyperpods.connect.integration.officialIslandEmissionToken
+import org.hyperpods.connect.integration.matchesOfficialIslandSnapshot
 import org.hyperpods.connect.integration.shouldTriggerOfficialHeadsetIsland
 import org.hyperpods.connect.integration.toOfficialHeadsetIslandPayload
 import org.hyperpods.connect.ui.state.HeadphoneUiState
 import org.hyperpods.connect.ui.state.HeadphoneUiStore
 import moe.chenxy.headphones.core.operation.FeatureCommand
-import org.hyperpods.connect.ipc.HeadphoneActionContract
+import org.hyperpods.connect.ipc.ModuleConfigContract
 import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.json.JSONObject
 
@@ -56,6 +57,7 @@ class BluetoothUpstreamHeadsetHook : HookContext() {
     private data class PendingOfficialIsland(
         val deviceAddress: String,
         val target: HeadphoneCommandTarget,
+        val snapshotRevision: Long,
         val payload: OfficialHeadsetIslandPayload,
         val createdAtMs: Long,
     ) {
@@ -228,6 +230,10 @@ class BluetoothUpstreamHeadsetHook : HookContext() {
             if (type != ROM_BUILD_ISLAND_MESSAGE && type != ROM_DELIVER_ISLAND_MESSAGE) return@hookAround chain.proceed()
             val handler = chain.thisObject ?: return@hookAround chain.proceed()
             val pending = synchronized(queuedOfficialIslands) { queuedOfficialIslands.remove(message.obj) }
+            if (pending != null && !HyperOsHeadphoneAdapter.state.matchesOfficialIslandSnapshot(
+                    pending.target, pending.snapshotRevision,
+                )
+            ) return@hookAround null
             val previous = islandDispatch.get()
             islandDispatch.set(IslandDispatch(handler, type, pending))
             try {
@@ -257,12 +263,12 @@ class BluetoothUpstreamHeadsetHook : HookContext() {
         context = ctx.applicationContext ?: ctx
         HeadphoneSnapshotReceiver.register(context ?: ctx)
         val filter = IntentFilter().apply {
-            addAction(HeadphoneActionContract.ACTION_CONFIG_CHANGED)
+            addAction(ModuleConfigContract.ACTION_CONFIG_CHANGED)
         }
         context?.registerReceiver(object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (!isSentFrom(IpcSenderPolicy.moduleOnly)) return
-                if (intent?.action != HeadphoneActionContract.ACTION_CONFIG_CHANGED) return
+                if (intent?.action != ModuleConfigContract.ACTION_CONFIG_CHANGED) return
                 refreshConfig()
                 notifyRealStatus("config-changed")
                 showOfficialHeadsetIsland(HeadphoneUiStore.state.value, "config-changed")
@@ -375,7 +381,7 @@ class BluetoothUpstreamHeadsetHook : HookContext() {
                     rememberCallback(callback, selected)
                     result = null
                     Log.d(TAG, "runtimeBinder.register swallowed callback=$callback device=${device.describe()}")
-                    requestBluetoothStatus("register", target)
+                    requestBluetoothStatus("register")
                     sendRealStatus(device, "register")
                     sendRealStatusDelayed(device, "register-refresh", 350L)
                 }
@@ -388,7 +394,7 @@ class BluetoothUpstreamHeadsetHook : HookContext() {
                 rememberCallback(callback, OwnedDevice(device, target))
                 result = null
                 Log.d(TAG, "runtimeBinder.registerCallbackDevice swallowed callback=$callback device=${device.describe()}")
-                requestBluetoothStatus("registerCallbackDevice", target)
+                requestBluetoothStatus("registerCallbackDevice")
                 sendRealStatus(device, "registerCallbackDevice")
                 sendRealStatusDelayed(device, "registerCallbackDevice-refresh", 350L)
             }
@@ -408,11 +414,11 @@ class BluetoothUpstreamHeadsetHook : HookContext() {
         runCatching {
             hookBefore(binderClass.method(methodName, BluetoothDevice::class.java)) {
                 val device = args[0] as? BluetoothDevice
-                val target = HyperOsHeadphoneAdapter.ownedState(device?.address)?.commandTarget() ?: return@hookBefore
+                if (HyperOsHeadphoneAdapter.ownedState(device?.address) == null) return@hookBefore
                 rememberDevice(device)
                 result = null
                 Log.d(TAG, "runtimeBinder.$methodName swallowed device=${device.describe()}")
-                requestBluetoothStatus(methodName, target)
+                requestBluetoothStatus(methodName)
                 after(device, methodName)
                 sendRealStatusDelayed(device, "$methodName-refresh", 350L)
             }
@@ -465,11 +471,11 @@ class BluetoothUpstreamHeadsetHook : HookContext() {
             hookBefore(binderClass.method(methodName, BluetoothDevice::class.java, String::class.java)) {
                 val device = args[0] as? BluetoothDevice
                 val value = args[1] as? String
-                val target = HyperOsHeadphoneAdapter.ownedState(device?.address)?.commandTarget() ?: return@hookBefore
+                if (HyperOsHeadphoneAdapter.ownedState(device?.address) == null) return@hookBefore
                 rememberDevice(device)
                 result = null
                 Log.d(TAG, "runtimeBinder.$methodName swallowed value=$value device=${device.describe()}")
-                requestBluetoothStatus("$methodName:$value", target)
+                requestBluetoothStatus("$methodName:$value")
                 after(device, "$methodName:$value")
                 sendRealStatusDelayed(device, "$methodName-refresh:$value", 350L)
             }
@@ -583,7 +589,10 @@ class BluetoothUpstreamHeadsetHook : HookContext() {
             return
         }
         val current = HyperOsHeadphoneAdapter.state
-        if (current.commandTarget() != state.commandTarget() || !current.supportsAddress(state.address)) return
+        val target = state.commandTarget() ?: return
+        if (!current.matchesOfficialIslandSnapshot(target, state.snapshotRevision) ||
+            !current.supportsAddress(state.address)
+        ) return
         val appContext = context ?: return
         val device = runCatching {
             appContext.getSystemService(BluetoothManager::class.java)
@@ -593,7 +602,6 @@ class BluetoothUpstreamHeadsetHook : HookContext() {
         if (!HyperOsHeadphoneAdapter.supports(device.address)) return
 
         rememberDevice(device)
-        val target = state.commandTarget() ?: return
         val address = normalizeIslandAddress(device.address) ?: return
         val pending = synchronized(pendingOfficialIslands) {
             val now = SystemClock.elapsedRealtime()
@@ -602,7 +610,8 @@ class BluetoothUpstreamHeadsetHook : HookContext() {
             if (pendingOfficialIslands.size >= OFFICIAL_ISLAND_PENDING_LIMIT) {
                 pendingOfficialIslands.remove(pendingOfficialIslands.keys.first())
             }
-            PendingOfficialIsland(address, target, payload, now).also { pendingOfficialIslands[address] = it }
+            PendingOfficialIsland(address, target, state.snapshotRevision, payload, now)
+                .also { pendingOfficialIslands[address] = it }
         }
         runCatching {
             val apiClass = findClass("com.android.bluetooth.ble.app.MiuiBluetoothNotificationApi")
@@ -675,7 +684,7 @@ class BluetoothUpstreamHeadsetHook : HookContext() {
         val delivery = dispatch.pending?.takeIf { it.deviceAddress == address } ?: return
         if (runCatching { getObjectField(instance, "mHandler") }.getOrNull() !== dispatch.handler) return
         val pending = pendingOfficialIsland(address, delivery) ?: return
-        if (HyperOsHeadphoneAdapter.ownedState(pending.deviceAddress)?.commandTarget() != pending.target) return
+        if (!HyperOsHeadphoneAdapter.state.matchesOfficialIslandSnapshot(pending.target, pending.snapshotRevision)) return
         val payload = pending.payload
         val leftText = payload.leftBattery
             .takeIf { it != OfficialHeadsetIslandPayload.BATTERY_UNAVAILABLE }
@@ -717,10 +726,10 @@ class BluetoothUpstreamHeadsetHook : HookContext() {
         )
     }
 
-    private fun requestBluetoothStatus(reason: String, target: HeadphoneCommandTarget) {
+    private fun requestBluetoothStatus(reason: String) {
         runCatching {
             val ctx = context ?: return
-            HyperOsHeadphoneAdapter.execute(ctx, target, FeatureCommand.RefreshAll)
+            HeadphoneSnapshotReceiver.requestSnapshot(ctx)
             Log.d(TAG, "requested bluetooth status reason=$reason package=$packageName")
         }.onFailure {
             Log.w(TAG, "request bluetooth status failed reason=$reason package=$packageName", it)

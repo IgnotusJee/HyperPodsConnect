@@ -1,7 +1,9 @@
 package org.hyperpods.connect.ipc
 
 import android.content.Intent
+import kotlinx.serialization.Serializable
 
+@Serializable
 data class HeadphoneCommandTarget(
     val hostInstanceId: String,
     val deviceId: String,

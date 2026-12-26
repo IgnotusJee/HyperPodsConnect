@@ -47,6 +47,10 @@ object HeadphoneIpcContract {
     const val EXTRA_PAYLOAD_JSON = "payload_json"
     const val EXTRA_TIMESTAMP = "timestamp"
 
+    const val TYPE_CONNECT_DEVICE = "connect_device"
+    const val TYPE_DISCONNECT_DEVICE = "disconnect_device"
+    const val TYPE_REQUEST_COMMAND_RESULT = "request_command_result"
+    private const val TYPE_COMMAND_RESULT = "command_result"
     const val TYPE_REQUEST_SNAPSHOT = "request_snapshot"
     const val TYPE_REFRESH_ALL = "refresh_all"
     const val TYPE_REFRESH_FEATURE = "refresh_feature"
@@ -84,9 +88,8 @@ object HeadphoneIpcContract {
         setPackage(targetPackage)
         putExtra(EXTRA_CONTRACT_VERSION, VERSION)
         putExtra(EXTRA_REQUEST_ID, requestId)
-        require((command.type == TYPE_REQUEST_SNAPSHOT) == (target == null))
+        require(IpcCommandValidator.validEnvelope(command, requestId, target))
         if (target != null) {
-            require(target.isValid)
             target.writeTo(this)
         }
         putExtra(EXTRA_TYPE, command.type)
@@ -117,20 +120,42 @@ object HeadphoneIpcContract {
             intent.action != ACTION_HEADPHONE_COMMAND ||
             intent.getIntExtra(EXTRA_CONTRACT_VERSION, -1) != VERSION
         ) return null
-        val requestId = intent.getStringExtra(EXTRA_REQUEST_ID)?.takeIf(String::isNotBlank)
+        val requestId = intent.getStringExtra(EXTRA_REQUEST_ID)?.takeIf(IpcCommandValidator::validRequestId)
             ?: return null
         val payload = intent.getStringExtra(EXTRA_PAYLOAD_JSON)
             ?.let(HeadphoneIpcCodec::decodeCommand)
             ?: return null
         if (intent.getStringExtra(EXTRA_TYPE) != payload.type) return null
-        val target = if (payload.type == TYPE_REQUEST_SNAPSHOT) null
-            else HeadphoneCommandTarget.readFrom(intent)?.takeIf { it.isValid } ?: return null
+        val target = if (payload.type == TYPE_REQUEST_SNAPSHOT) {
+            if (intent.hasExtra(EXTRA_HOST_INSTANCE_ID) || intent.hasExtra(EXTRA_DEVICE_ID) ||
+                intent.hasExtra(EXTRA_GENERATION_ID) || intent.hasExtra(EXTRA_VENDOR_ID)
+            ) return null
+            null
+        }
+            else HeadphoneCommandTarget.readFrom(intent) ?: return null
+        if (!IpcCommandValidator.validEnvelope(payload, requestId, target)) return null
         return IpcCommandEnvelope(
             requestId = requestId,
             target = target,
             timestamp = intent.getLongExtra(EXTRA_TIMESTAMP, 0),
             payload = payload,
         )
+    }
+
+    internal fun commandResultIntent(result: CommandResultReply, targetPackage: String): Intent =
+        Intent(ACTION_HEADPHONE_EVENT).apply {
+            setPackage(targetPackage)
+            putExtra(EXTRA_CONTRACT_VERSION, VERSION)
+            putExtra(EXTRA_TYPE, TYPE_COMMAND_RESULT)
+            putExtra(EXTRA_PAYLOAD_JSON, HeadphoneIpcCodec.encodeResult(result))
+        }
+
+    internal fun decodeCommandResult(intent: Intent): CommandResultReply? {
+        if (intent.action != ACTION_HEADPHONE_EVENT ||
+            intent.getIntExtra(EXTRA_CONTRACT_VERSION, -1) != VERSION ||
+            intent.getStringExtra(EXTRA_TYPE) != TYPE_COMMAND_RESULT
+        ) return null
+        return intent.getStringExtra(EXTRA_PAYLOAD_JSON)?.let(HeadphoneIpcCodec::decodeResult)
     }
 
     fun decodeSnapshot(intent: Intent): HeadphoneSnapshotPayload? {
@@ -143,7 +168,10 @@ object HeadphoneIpcContract {
             ?.let(HeadphoneIpcCodec::decodeSnapshot)
             ?.takeIf {
                 it.contractVersion == VERSION &&
-                    it.hostInstanceId.isNotBlank()
+                    it.hostInstanceId.isNotBlank() &&
+                    (if (it.generationId == 0L) {
+                        it == HeadphoneSnapshotPayload.coldIdle(it.hostInstanceId, it.emittedAtMillis)
+                    } else it.generationId > 0 && it.deviceId.isNotBlank() && it.snapshotRevision > 0)
             }
     }
 }
@@ -180,6 +208,7 @@ data class IpcCommandPayload(
     val name: String? = null,
     val extensionId: String? = null,
     val extensionVersion: Int? = null,
+    val originalRequestId: String? = null,
 ) {
     fun toFeatureCommand(): FeatureCommand? = when (type) {
         HeadphoneIpcContract.TYPE_SET_EXTENSION -> runCatching {
@@ -320,10 +349,31 @@ data class HeadphoneSnapshotPayload(
     val equalizerCurve: EqualizerCurveValuePayload? = null,
     val operation: OperationPayload?,
     val emittedAtMillis: Long,
+    val snapshotRevision: Long = 0,
     val extensions: Map<String, FeatureValuePayload> = emptyMap(),
     val extensionCapabilities: Map<String, ExtensionCapabilityPayload> = emptyMap(),
 ) {
     companion object {
+        fun coldIdle(hostInstanceId: String, emittedAtMillis: Long) = HeadphoneSnapshotPayload(
+            hostInstanceId = hostInstanceId,
+            deviceId = "",
+            generationId = 0,
+            vendorId = null,
+            primaryAddress = null,
+            deviceName = null,
+            connection = IpcConnectionState.IDLE,
+            protocolReady = false,
+            transport = null,
+            firmware = null,
+            compatibility = null,
+            batteries = emptyList(),
+            wearing = emptyMap(),
+            features = emptyMap(),
+            capabilities = emptyList(),
+            operation = null,
+            emittedAtMillis = emittedAtMillis,
+        )
+
         fun from(snapshot: HeadphoneSnapshot, hostInstanceId: String): HeadphoneSnapshotPayload {
             require(hostInstanceId.isNotBlank()) { "hostInstanceId must not be blank" }
             val profile = snapshot.profile
@@ -466,6 +516,7 @@ data class HeadphoneSnapshotPayload(
                     )
                 },
                 emittedAtMillis = snapshot.emittedAtMillis,
+                snapshotRevision = snapshot.snapshotRevision,
             )
         }
     }
@@ -638,6 +689,13 @@ object HeadphoneIpcCodec {
         encodeDefaults = true
         ignoreUnknownKeys = true
     }
+
+    internal fun encodeResult(reply: CommandResultReply): String = json.encodeToString(reply)
+
+    internal fun decodeResult(value: String): CommandResultReply? = runCatching {
+        if (value.length > 16_384) return null
+        json.decodeFromString<CommandResultReply>(value).takeIf { it.isValid }
+    }.getOrNull()
 
     fun encodeCommand(payload: IpcCommandPayload): String {
         payload.validateExtension()

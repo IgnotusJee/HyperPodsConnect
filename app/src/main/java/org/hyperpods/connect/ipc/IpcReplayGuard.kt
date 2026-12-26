@@ -12,11 +12,9 @@ internal class IpcReplayGuard(
     fun accept(requestId: String, timestamp: Long): Boolean {
         val now = clock()
         if (timestamp < now - maxAgeMillis || timestamp > now + maxFutureSkewMillis) return false
-        if (acceptedRequests.containsKey(requestId)) return false
+        acceptedRequests.values.removeAll { it < now - maxAgeMillis }
+        if (acceptedRequests.containsKey(requestId) || acceptedRequests.size >= capacity) return false
         acceptedRequests[requestId] = timestamp
-        while (acceptedRequests.size > capacity) {
-            acceptedRequests.remove(acceptedRequests.entries.first().key)
-        }
         return true
     }
 }

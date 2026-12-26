@@ -1,5 +1,6 @@
 package org.hyperpods.connect.hook.milink
 
+import org.hyperpods.connect.ui.state.acceptFixture
 import android.app.Activity
 import android.app.Application
 import android.content.ContextWrapper
@@ -389,7 +390,7 @@ class MiLinkCardLifecycleTest {
         canWriteSpatial: Boolean = true,
         spatialValue: String? = null,
     ) {
-        assertTrue(HeadphoneUiStore.accept(HeadphoneSnapshotPayload(
+        assertTrue(HeadphoneUiStore.acceptFixture(HeadphoneSnapshotPayload(
             hostInstanceId = host,
             deviceId = "device",
             generationId = 1,
@@ -414,7 +415,7 @@ class MiLinkCardLifecycleTest {
                 }
             },
             operation = null,
-            emittedAtMillis = emittedAt,
+            emittedAtMillis = emittedAt, snapshotRevision = emittedAt,
         )))
     }
 }

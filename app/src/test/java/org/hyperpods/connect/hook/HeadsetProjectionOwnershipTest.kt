@@ -1,5 +1,6 @@
 package org.hyperpods.connect.hook
 
+import org.hyperpods.connect.ui.state.acceptFixture
 import android.app.Application
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
@@ -26,7 +27,7 @@ import org.hyperpods.connect.integration.HyperOsOfficialIslandConfig
 import org.hyperpods.connect.ipc.BatteryPayload
 import org.hyperpods.connect.ipc.CapabilityPayload
 import org.hyperpods.connect.ipc.FeatureValuePayload
-import org.hyperpods.connect.ipc.HeadphoneActionContract
+import org.hyperpods.connect.ipc.ModuleConfigContract
 import org.hyperpods.connect.ipc.HeadphoneIpcContract
 import org.hyperpods.connect.ipc.HeadphoneSnapshotPayload
 import org.hyperpods.connect.ipc.IpcConnectionState
@@ -132,9 +133,9 @@ class HeadsetProjectionOwnershipTest {
             assertNoIsland()
 
             hook.prefs.edit().putString(ConfigManager.PREF_KEY_HYPEROS_PRESENTATION_TYPE_ID, "01010608").apply()
-            val intent = Intent(HeadphoneActionContract.ACTION_CONFIG_CHANGED)
+            val intent = Intent(ModuleConfigContract.ACTION_CONFIG_CHANGED)
             val receiver = shadowOf(app).registeredReceivers.single {
-                it.intentFilter.hasAction(HeadphoneActionContract.ACTION_CONFIG_CHANGED)
+                it.intentFilter.hasAction(ModuleConfigContract.ACTION_CONFIG_CHANGED)
             }.broadcastReceiver
             val pending = BroadcastReceiver.PendingResult::class.java.getDeclaredConstructor().newInstance()
             setObjectField(pending, "mSentFromPackage", HeadphoneIpcContract.MODULE_PACKAGE)
@@ -152,7 +153,7 @@ class HeadsetProjectionOwnershipTest {
     }
 
     @Test
-    fun `delayed A delivery preserves native text while B consumes its captured battery once`() {
+    fun `delayed A delivery preserves native text while current B consumes its captured battery once`() {
         val fixture = IslandFixture()
         val a = device("11:22:33:44:55:66")
         val b = device("AA:BB:CC:DD:EE:FF")
@@ -160,11 +161,29 @@ class HeadsetProjectionOwnershipTest {
         val paramsB = fixture.queue(b, generation = 2, level = 32)
         assertEquals(2, MiuiBluetoothNotificationApi.addConnectManagerCalls)
         assertEquals(listOf(a.address to 79, b.address to 32), MiuiBluetoothNotificationApi.queuedToasts)
-        publish(b, generation = 2, withValues = true, level = 33, emittedAtMillis = 3)
-
         assertNative(fixture.deliver(a.address, paramsA))
         assertPatched(fixture.deliver(b.address.lowercase(), paramsB), "32%")
         assertNative(fixture.deliver(b.address, paramsB))
+    }
+
+    @Test
+    fun `newer revision suppresses the posted island and its stale queued ROM delivery in the same generation`() {
+        val fixture = IslandFixture()
+        val device = device("11:22:33:44:55:66")
+        publish(device, generation = 1, withValues = true, level = 79)
+        val originating = HeadphoneUiStore.state.value
+        Handler(Looper.getMainLooper()).post {
+            callMethod(fixture.hook, "showOfficialHeadsetIsland", originating, "snapshot")
+        }
+        publish(device, generation = 1, withValues = true, level = 65, emittedAtMillis = 2)
+        assertEquals(originating.commandTarget(), HeadphoneUiStore.state.value.commandTarget())
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(MiuiBluetoothNotificationApi.queuedToasts.isEmpty())
+        assertEquals(0, MiuiBluetoothNotificationApi.addConnectManagerCalls)
+
+        val params = fixture.queue(device, generation = 1, level = 65, revision = 3)
+        publish(device, generation = 1, withValues = true, level = 57, emittedAtMillis = 4)
+        assertNative(fixture.deliver(device.address, params))
     }
 
     @Test
@@ -248,8 +267,8 @@ class HeadsetProjectionOwnershipTest {
             }
         }
 
-        fun queue(device: BluetoothDevice, generation: Long, level: Int): MiuiBluetoothNotification.a {
-            publish(device, generation, withValues = true, level = level)
+        fun queue(device: BluetoothDevice, generation: Long, level: Int, revision: Long = generation): MiuiBluetoothNotification.a {
+            publish(device, generation, withValues = true, level = level, emittedAtMillis = revision)
             request = null
             callMethod(hook, "showOfficialHeadsetIsland", HeadphoneUiStore.state.value, "test")
             return MiuiBluetoothNotification.a().also { params ->
@@ -314,7 +333,7 @@ class HeadsetProjectionOwnershipTest {
         level: Int = 79,
         emittedAtMillis: Long = generation,
     ) {
-        assertTrue(HeadphoneUiStore.accept(HeadphoneSnapshotPayload(
+        assertTrue(HeadphoneUiStore.acceptFixture(HeadphoneSnapshotPayload(
             hostInstanceId = "host", deviceId = device.address, generationId = generation,
             vendorId = "SONY", primaryAddress = device.address, deviceName = "Device",
             connection = IpcConnectionState.READY, protocolReady = true, transport = "CLASSIC_SPP",
@@ -327,7 +346,7 @@ class HeadsetProjectionOwnershipTest {
             capabilities = if (withValues) {
                 listOf(CapabilityPayload("NOISE_CONTROL", true, true, "VERIFIED", true, listOf("NOISE_CANCELLATION_DEEP")))
             } else emptyList(),
-            operation = null, emittedAtMillis = emittedAtMillis,
+            operation = null, emittedAtMillis = emittedAtMillis, snapshotRevision = emittedAtMillis,
         )))
     }
 

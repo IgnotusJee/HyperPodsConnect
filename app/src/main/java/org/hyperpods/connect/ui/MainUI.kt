@@ -13,7 +13,6 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
-import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
 import androidx.compose.foundation.background
@@ -34,7 +33,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -53,10 +51,7 @@ import org.hyperpods.connect.config.DeviceArtworkSource
 import org.hyperpods.connect.config.PodImagePrefs
 import org.hyperpods.connect.config.PodImageResource
 import org.hyperpods.connect.ipc.HeadphoneSnapshotReceiver
-import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.ipc.HeadphoneCommandClient
-import org.hyperpods.connect.ipc.IpcSenderPolicy
-import org.hyperpods.connect.ipc.isSentFrom
 import org.hyperpods.connect.ipc.sendIdentitySharedBroadcast
 import moe.chenxy.headphones.core.feature.EqualizerPreset
 import moe.chenxy.headphones.core.feature.EqualizerCurve
@@ -64,8 +59,6 @@ import moe.chenxy.headphones.core.feature.FeatureId
 import moe.chenxy.headphones.core.feature.SpatialAudioMode
 import moe.chenxy.headphones.core.operation.FeatureCommand
 import moe.chenxy.headphones.core.feature.NoiseControlMode
-import org.hyperpods.connect.pods.WearState
-import org.hyperpods.connect.pods.WearStatus
 import org.hyperpods.connect.ui.pages.AboutPage
 import org.hyperpods.connect.ui.pages.DeviceCapabilitiesPage
 import org.hyperpods.connect.ui.pages.EqualizerPage
@@ -74,13 +67,10 @@ import org.hyperpods.connect.integration.HyperOsOfficialIslandConfig
 import org.hyperpods.connect.ui.pages.RfcommDebugPage
 import org.hyperpods.connect.ui.pages.ThemeSettingsPage
 import org.hyperpods.connect.ui.state.HeadphoneUiStore
-import org.hyperpods.connect.ui.state.UiConnectionState
 import org.hyperpods.connect.utils.RootManager
-import org.hyperpods.connect.integration.HeadphoneBatteryPresentation
-import org.hyperpods.connect.ipc.HeadphoneActionContract
-import org.hyperpods.connect.integration.BatterySlotPresentation
+import org.hyperpods.connect.ipc.ModuleConfigContract
+import org.hyperpods.connect.ipc.RfcommDiagnosticsContract
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Icon
@@ -124,20 +114,8 @@ fun MainUI(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val headphoneUiState = HeadphoneUiStore.state.collectAsState().value
-    val currentTarget = headphoneUiState.takeIf { it.connected }?.commandTarget()?.takeIf { it.isValid }
-    var displayedTarget by remember { mutableStateOf<HeadphoneCommandTarget?>(null) }
-    val commandTarget = currentTarget?.takeIf { it == displayedTarget }
+    val commandTarget = headphoneUiState.commandTarget()
 
-    val mainTitle = remember { mutableStateOf("") }
-    val batteryParams = remember { mutableStateOf(HeadphoneBatteryPresentation()) }
-    val wearStatus = remember { mutableStateOf(WearStatus()) }
-    val ancMode = remember { mutableStateOf(NoiseControlMode.OFF) }
-    /** Smart-mode current auto-applied NC level (LIGHT/MEDIUM/DEEP), or null. */
-    val smartAncLevel = remember { mutableStateOf<NoiseControlMode?>(null) }
-    val hookConnected = remember { mutableStateOf(false) }
-    val gameMode = remember { mutableStateOf(false) }
-    val transparencyVocalEnhancement = remember { mutableStateOf(false) }
-    val dualDeviceConnection = remember { mutableStateOf(false) }
     val tabs = remember { MainTab.entries.toList() }
     var selectedTab by remember { mutableStateOf(MainTab.Module) }
     var hasAppliedDefaultTab by remember { mutableStateOf(false) }
@@ -146,13 +124,8 @@ fun MainUI(
     var showDevicePicker by remember { mutableStateOf(false) }
     var showRestartScopeDialog by remember { mutableStateOf(false) }
     var restartingScopes by remember { mutableStateOf(false) }
-    var connectingDeviceAddress by remember { mutableStateOf<String?>(null) }
-    var connectedDeviceAddress by remember { mutableStateOf("") }
-    var showConnectErrorDialog by remember { mutableStateOf(false) }
-    var hookConnectionState by remember { mutableStateOf("disconnected") }
-    var pendingOpenEarphonesAfterPickerLoaded by remember { mutableStateOf(false) }
-    var lastBluetoothServiceAliveMs by remember { mutableStateOf(0L) }
-    var bluetoothServiceResponsive by remember { mutableStateOf(false) }
+    val connectingDeviceAddress = HeadphoneCommandClient.selection.collectAsState().value?.address
+    val showConnectErrorDialog = HeadphoneUiStore.store.selectionRejected.collectAsState().value
     val backgroundColor = appBackground()
     val overlayBottomBar = floatingBottomBar.value || blurBottomBar.value
     val pageBottomContentPadding = if (overlayBottomBar) 104.dp else 28.dp
@@ -168,7 +141,7 @@ fun MainUI(
     // Auto game mode preference (persisted)
     val prefs = remember { context.getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE) }
     val appConfig = remember { ConfigManager.refreshFromPrefs(prefs) }
-    val autoGameMode = remember { mutableStateOf(prefs.getBoolean("auto_game_mode", false)) }
+    val autoGameMode = remember { mutableStateOf(appConfig.autoLowLatencyEnabled) }
     val notificationClickAction = remember { mutableStateOf(appConfig.notificationClickAction) }
     val moreClickAction = remember { mutableStateOf(appConfig.moreClickAction) }
     val desktopIconHidden = remember { mutableStateOf(isLauncherIconHidden(context)) }
@@ -177,141 +150,36 @@ fun MainUI(
     val islandMode = remember { mutableStateOf(appConfig.islandMode) }
     val islandShowTimings = remember { mutableStateOf(appConfig.islandShowTimings) }
     val connectionPopupEnabled = remember { mutableStateOf(appConfig.connectionPopupEnabled) }
-    val spatialAudioMode = remember { mutableStateOf(SpatialAudioMode.OFF) }
-    val spatialSoundSwitch = remember { mutableStateOf(false) }
-    val eqPresetId = remember { mutableStateOf<String?>(null) }
     val earphonePrefs = remember { mutableStateOf(PodImagePrefs.load(prefs)) }
     val adaptiveCapabilityOverride = remember { mutableStateOf(appConfig.adaptiveCapabilityOverride) }
     val spatialAudioCapabilityOverride = remember { mutableStateOf(appConfig.spatialAudioCapabilityOverride) }
     val spatialSoundSwitchCapabilityOverride = remember { mutableStateOf(appConfig.spatialSoundSwitchCapabilityOverride) }
 
-    val canShowDetailPage = hookConnected.value
-    val showEarphoneDetail = canShowDetailPage && !showDevicePicker
-    val displayBattery = batteryParams.value
-    val displayWearStatus = wearStatus.value
-    val displayAnc = ancMode.value
-    val displayGameMode = gameMode.value
-    val displayTransparencyVocalEnhancement = transparencyVocalEnhancement.value
-    val displayDualDeviceConnection = dualDeviceConnection.value
-    val displayTitle = mainTitle.value.takeIf { it.isNotBlank() && hookConnected.value } ?: mainTitle.value
-    val displayFeatures = headphoneUiState.features
+    val connectedDeviceAddress = headphoneUiState.address.orEmpty().takeIf { headphoneUiState.connected }.orEmpty()
+    val showEarphoneDetail = headphoneUiState.connected && !showDevicePicker
 
-    LaunchedEffect(headphoneUiState) {
-        val state = headphoneUiState
-        val wasConnected = hookConnected.value
-        if (state.connection == UiConnectionState.DISCONNECTED) {
-            connectedDeviceAddress = ""
-        } else {
-            state.address?.let { connectedDeviceAddress = it }
-        }
-        if (state.title.isNotBlank()) mainTitle.value = state.title
-        hookConnectionState = when (state.connection) {
-            UiConnectionState.CONNECTED -> "connected"
-            UiConnectionState.CONNECTING -> "connecting"
-            UiConnectionState.ERROR -> "error"
-            UiConnectionState.DISCONNECTED -> "disconnected"
-        }
-        hookConnected.value = state.connected
-
-        fun battery(component: String): BatterySlotPresentation? = state.batteries[component]?.let {
-            BatterySlotPresentation(it.level, it.charging, true, 0)
-        }
-        batteryParams.value = HeadphoneBatteryPresentation(
-            left = battery("LEFT") ?: battery("SINGLE"),
-            right = battery("RIGHT"),
-            case = battery("CASE"),
-        )
-        fun wear(component: String): WearState? = when (state.wearing[component]) {
-            "WEARING" -> WearState.WEARING
-            "REMOVED" -> WearState.REMOVED
-            "IN_CASE" -> WearState.IN_CASE
-            else -> null
-        }
-        wearStatus.value = WearStatus(
-            left = wear("LEFT"),
-            right = wear("RIGHT"),
-        )
-        state.feature(FeatureId.NOISE_CONTROL.name)?.displayed?.let {
-            runCatching { NoiseControlMode.valueOf(it) }.getOrNull()
-                ?.let { value -> ancMode.value = value }
-        }
-        smartAncLevel.value = state.noiseControlActiveMode?.let {
-            runCatching { NoiseControlMode.valueOf(it) }.getOrNull()
-        }
-        state.feature(FeatureId.TRANSPARENCY_VOCAL_ENHANCEMENT.name)
-            ?.displayed?.toBooleanStrictOrNull()
-            ?.let { transparencyVocalEnhancement.value = it }
-        state.feature(FeatureId.LOW_LATENCY.name)?.displayed?.toBooleanStrictOrNull()
-            ?.let { gameMode.value = it }
-        state.feature(FeatureId.SPATIAL_AUDIO.name)?.displayed?.let {
-            runCatching { SpatialAudioMode.valueOf(it) }.getOrNull()
-                ?.let { value -> spatialAudioMode.value = value }
-        }
-        state.feature(FeatureId.SPATIAL_SOUND_SWITCH.name)
-            ?.displayed?.toBooleanStrictOrNull()
-            ?.let { spatialSoundSwitch.value = it }
-        state.feature(FeatureId.EQUALIZER.name)?.displayed?.let { eqPresetId.value = it }
-        state.feature(FeatureId.DUAL_DEVICE_CONNECTION.name)
-            ?.displayed?.toBooleanStrictOrNull()
-            ?.let { dualDeviceConnection.value = it }
-
-        displayedTarget = currentTarget
-        if (state.connected) {
-            connectingDeviceAddress = null
-            earphonePrefs.value = PodImagePrefs.upsertConnected(
-                prefs = prefs,
-                service = xposedService,
-                address = connectedDeviceAddress,
-                name = state.title,
-            )
-            if (!wasConnected) {
-                pendingOpenEarphonesAfterPickerLoaded = true
-            }
-        } else if (state.connection == UiConnectionState.DISCONNECTED) {
-            connectedDeviceAddress = ""
-        }
-    }
-
-    LaunchedEffect(displayTitle) {
-        if (displayTitle.isNotEmpty()) {
-            mainTitle.value = displayTitle
-        }
-    }
-
-    LaunchedEffect(canShowDetailPage) {
-        if (!hasAppliedDefaultTab) {
-            selectedTab = if (canShowDetailPage) MainTab.Earphones else MainTab.Module
-            hasAppliedDefaultTab = true
-        }
-    }
-
-    LaunchedEffect(hookConnectionState) {
-        if (hookConnectionState == "error") {
-            connectingDeviceAddress = null
-            pendingOpenEarphonesAfterPickerLoaded = false
-            showConnectErrorDialog = true
-            showDevicePicker = true
-        }
-    }
-
-    LaunchedEffect(pendingOpenEarphonesAfterPickerLoaded, connectingDeviceAddress, hookConnected.value) {
-        if (pendingOpenEarphonesAfterPickerLoaded && connectingDeviceAddress == null && hookConnected.value) {
-            withFrameNanos { }
-            pendingOpenEarphonesAfterPickerLoaded = false
+    LaunchedEffect(commandTarget, connectedDeviceAddress, connectingDeviceAddress) {
+        if (commandTarget != null && !showConnectErrorDialog &&
+            (connectingDeviceAddress == null || connectingDeviceAddress.equals(connectedDeviceAddress, ignoreCase = true))
+        ) {
             showDevicePicker = false
         }
     }
 
-    val serviceAliveReceiver = remember {
-        object : BroadcastReceiver() {
-            override fun onReceive(p0: Context?, p1: Intent?) {
-                if (!isSentFrom(IpcSenderPolicy.bluetoothOnly)) return
-                if (p1?.action != HeadphoneActionContract.ACTION_MODULE_BLUETOOTH_SERVICE_ALIVE) return
-                lastBluetoothServiceAliveMs = SystemClock.elapsedRealtime()
-                bluetoothServiceResponsive = true
-            }
+    LaunchedEffect(commandTarget, connectedDeviceAddress, headphoneUiState.title) {
+        if (commandTarget != null) {
+            earphonePrefs.value = PodImagePrefs.upsertConnected(prefs, xposedService,
+                connectedDeviceAddress, headphoneUiState.title)
         }
     }
+
+    LaunchedEffect(headphoneUiState.connected) {
+        if (!hasAppliedDefaultTab) {
+            selectedTab = if (headphoneUiState.connected) MainTab.Earphones else MainTab.Module
+            hasAppliedDefaultTab = true
+        }
+    }
+
     val bluetoothStateReceiver = remember {
         object : BroadcastReceiver() {
             override fun onReceive(p0: Context?, p1: Intent?) {
@@ -329,49 +197,19 @@ fun MainUI(
         }
         HyperPodsConnectApp.addServiceListener(serviceListener)
 
-        context.registerReceiver(
-            serviceAliveReceiver,
-            IntentFilter(HeadphoneActionContract.ACTION_MODULE_BLUETOOTH_SERVICE_ALIVE),
-            Context.RECEIVER_EXPORTED,
-        )
         context.registerReceiver(bluetoothStateReceiver, IntentFilter().apply {
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         }, Context.RECEIVER_EXPORTED)
 
         HeadphoneSnapshotReceiver.requestSnapshot(context)
-        sendBluetoothModuleBroadcast(context, HeadphoneActionContract.ACTION_HEADPHONE_UI_INIT)
 
         onDispose {
-            sendBluetoothModuleBroadcast(context, HeadphoneActionContract.ACTION_HEADPHONE_UI_CLOSED)
+            sendBluetoothModuleBroadcast(context, RfcommDiagnosticsContract.ACTION_LOCK_ON_UI_CLOSE)
             try {
-                context.unregisterReceiver(serviceAliveReceiver)
                 context.unregisterReceiver(bluetoothStateReceiver)
             } catch (_: Exception) {}
             HyperPodsConnectApp.removeServiceListener(serviceListener)
-        }
-    }
-
-    LaunchedEffect(currentTarget) {
-        while (true) {
-            sendBluetoothModuleBroadcast(context, HeadphoneActionContract.ACTION_HEADPHONE_UI_INIT)
-            currentTarget?.let { HeadphoneCommandClient.execute(context, it, FeatureCommand.RefreshAll) }
-            delay(30_000L)
-        }
-    }
-
-    LaunchedEffect(selectedTab, hookConnected.value, currentTarget) {
-        sendBluetoothModuleBroadcast(context, HeadphoneActionContract.ACTION_HEADPHONE_UI_INIT)
-        if (selectedTab == MainTab.Module || hookConnected.value) {
-            currentTarget?.let { HeadphoneCommandClient.execute(context, it, FeatureCommand.RefreshAll) }
-        }
-    }
-
-    LaunchedEffect(lastBluetoothServiceAliveMs) {
-        while (true) {
-            bluetoothServiceResponsive = lastBluetoothServiceAliveMs > 0L &&
-                    SystemClock.elapsedRealtime() - lastBluetoothServiceAliveMs <= 75_000L
-            delay(5_000L)
         }
     }
 
@@ -395,37 +233,13 @@ fun MainUI(
         )
     }
 
-    fun clearPodConnectionState() {
-        connectingDeviceAddress = null
-        pendingOpenEarphonesAfterPickerLoaded = false
-        connectedDeviceAddress = ""
-        mainTitle.value = ""
-        batteryParams.value = HeadphoneBatteryPresentation()
-        wearStatus.value = WearStatus()
-        ancMode.value = NoiseControlMode.OFF
-        hookConnected.value = false
-        hookConnectionState = "disconnected"
-        showConnectErrorDialog = false
-        showDevicePicker = true
-        selectedTab = MainTab.Earphones
-    }
-
     fun requestControlSession(context: Context, device: BluetoothDevice) {
-        Intent(HeadphoneActionContract.ACTION_CONNECT_POD_REQUEST).apply {
-            putExtra("device", device)
-            setPackage("com.android.bluetooth")
-            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-            context.sendIdentitySharedBroadcast(this)
-        }
+        HeadphoneCommandClient.selectDevice(context, device)
     }
 
     fun onDeviceSelected(device: BluetoothDevice) {
-        connectingDeviceAddress = device.address
-        pendingOpenEarphonesAfterPickerLoaded = false
-        showConnectErrorDialog = false
         showDevicePicker = true
         selectedTab = MainTab.Earphones
-        hookConnectionState = "connecting"
         requestControlSession(context, device)
     }
 
@@ -482,27 +296,11 @@ fun MainUI(
     }
 
     fun onDeviceDisconnect(device: BluetoothDevice) {
-        connectingDeviceAddress = null
-        pendingOpenEarphonesAfterPickerLoaded = false
-        if (device.address == connectedDeviceAddress) {
-            hookConnected.value = false
-            hookConnectionState = "disconnected"
-            connectedDeviceAddress = ""
-            mainTitle.value = ""
-        }
-        Intent(HeadphoneActionContract.ACTION_DISCONNECT_POD_REQUEST).apply {
-            putExtra("device", device)
-            setPackage("com.android.bluetooth")
-            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-            context.sendIdentitySharedBroadcast(this)
-        }
+        HeadphoneCommandClient.disconnectDevice(context, device)
     }
 
     fun onConnectedDeviceClick() {
-        if (connectedDeviceAddress.isBlank() && mainTitle.value.isBlank()) return
-        pendingOpenEarphonesAfterPickerLoaded = false
-        hookConnected.value = true
-        hookConnectionState = "connected"
+        if (connectedDeviceAddress.isBlank()) return
         showDevicePicker = false
         selectedTab = MainTab.Earphones
         runCatching {
@@ -584,7 +382,7 @@ fun MainUI(
     }
 
     LaunchedEffect(
-        headphoneUiState.connected,
+        commandTarget,
         headphoneUiState.vendorId,
         headphoneUiState.address,
         headphoneUiState.title,
@@ -593,7 +391,7 @@ fun MainUI(
     ) {
         val state = headphoneUiState
         val address = state.address.orEmpty()
-        if (!state.connected || address.isBlank()) {
+        if (commandTarget == null || address.isBlank()) {
             return@LaunchedEffect
         }
         val resolved = withContext(Dispatchers.IO) {
@@ -625,7 +423,9 @@ fun MainUI(
             restartingScopes = false
             showRestartScopeDialog = false
             if (success && "com.android.bluetooth" in packages) {
-                clearPodConnectionState()
+                showDevicePicker = true
+                selectedTab = MainTab.Earphones
+                HeadphoneSnapshotReceiver.requestSnapshot(context)
             }
             Toast.makeText(
                 context,
@@ -638,143 +438,127 @@ fun MainUI(
     val entryProvider = entryProvider<Screen> {
         entry<Screen.Main> {
             MainTabsScaffold(
-                tabs = tabs,
-                selectedTab = selectedTab,
-                onTabSelected = { selectedTab = it },
-                floatingBottomBar = floatingBottomBar.value,
-                blurBottomBar = blurBottomBar.value,
-                backdrop = backdrop,
-                backgroundColor = backgroundColor,
-                overlayBottomBar = overlayBottomBar,
-                pageBottomContentPadding = pageBottomContentPadding,
-                xposedService = xposedService,
-                bluetoothServiceResponsive = bluetoothServiceResponsive,
-                bluetoothEnabled = bluetoothState.enabled,
-                bondedDeviceCount = bluetoothState.bondedCount,
-                onBluetoothStatusClick = { openBluetoothSettings() },
-                onPairedBluetoothClick = { openDevicePicker() },
-                showEarphoneDetail = showEarphoneDetail,
-                mainTitle = mainTitle.value,
-                displayTitle = displayTitle,
-                displayBattery = displayBattery,
-                displayTopology = headphoneUiState.batteryDisplayTopology,
-                displayWearStatus = displayWearStatus,
-                displayAnc = displayAnc,
-                onAncModeChange = { setAncMode(it) },
-                onAmbientSoundLevelChange = { setAmbientSoundLevel(it) },
-                smartAncLevel = smartAncLevel.value,
-                displayTransparencyVocalEnhancement = displayTransparencyVocalEnhancement,
-                onTransparencyVocalEnhancementChange = { setTransparencyVocalEnhancement(it) },
-                displayGameMode = displayGameMode,
-                onGameModeChange = { setGameMode(it) },
-                spatialAudioMode = spatialAudioMode.value,
-                onSpatialAudioModeChange = { setSpatialAudioMode(it) },
-                spatialSoundSwitch = spatialSoundSwitch.value,
-                onSpatialSoundSwitchChange = { setSpatialSoundSwitch(it) },
-                eqPresetId = eqPresetId.value,
-                onOpenEqualizer = { backStack.add(Screen.Equalizer) },
-                displayDualDeviceConnection = displayDualDeviceConnection,
-                onDualDeviceConnectionChange = { setDualDeviceConnection(it) },
-                features = displayFeatures,
-                operation = headphoneUiState.lastOperation?.takeIf { it.featureId != null },
-                earphonePrefs = earphonePrefs.value,
-                connectedDeviceAddress = connectedDeviceAddress,
-                connectingDeviceAddress = connectingDeviceAddress,
-                showConnectErrorDialog = showConnectErrorDialog,
-                onDeviceSelected = { onDeviceSelected(it) },
-                onConnectedDeviceClick = { onConnectedDeviceClick() },
-                onDeviceDisconnect = { onDeviceDisconnect(it) },
-                onDismissConnectError = { showConnectErrorDialog = false },
-                desktopIconHidden = desktopIconHidden,
-                onDesktopIconHiddenChange = {
-                    desktopIconHidden.value = it
-                    setLauncherIconHidden(context, it)
-                },
-                logLevel = logLevel,
-                onLogLevelChange = {
-                    logLevel.value = it
-                    ConfigManager.updateLogLevel(prefs, xposedService, it)
-                    broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
-                    broadcastConfigChanged(context, "com.milink.service", commandTarget)
-                    broadcastConfigChanged(context, "com.xiaomi.bluetooth", commandTarget)
-                },
-                islandMode = islandMode,
-                onIslandModeChange = {
-                    islandMode.value = it
-                    ConfigManager.updateIslandMode(prefs, xposedService, it)
-                    broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
-                    broadcastConfigChanged(context, "com.xiaomi.bluetooth", commandTarget)
-                },
-                islandShowTimings = islandShowTimings,
-                onIslandShowTimingsChange = {
-                    islandShowTimings.value = it
-                    ConfigManager.updateIslandShowTimings(prefs, xposedService, it)
-                    broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
-                },
-                connectionPopupEnabled = connectionPopupEnabled,
-                onConnectionPopupEnabledChange = {
-                    connectionPopupEnabled.value = it
-                    ConfigManager.updateConnectionPopupEnabled(prefs, xposedService, it)
-                    broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
-                },
-                appLanguage = appLanguage,
-                onAppLanguageChange = {
-                    appLanguage.value = it
-                    onAppLanguageChange(it)
-                },
-                autoGameMode = autoGameMode,
-                onAutoGameModeChange = {
-                    autoGameMode.value = it
-                    prefs.edit().putBoolean("auto_game_mode", it).apply()
-                    Intent(HeadphoneActionContract.ACTION_AUTO_GAME_MODE_CHANGED).apply {
-                        setPackage("com.android.bluetooth")
-                        putExtra("enabled", it)
-                        addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-                        context.sendIdentitySharedBroadcast(this)
-                    }
-                },
-                notificationClickAction = notificationClickAction,
-                onNotificationClickActionChange = {
-                    notificationClickAction.value = it
-                    ConfigManager.updateNotificationClickAction(prefs, xposedService, it)
-                    broadcastConfigChanged(context, "com.xiaomi.bluetooth", commandTarget)
-                },
-                moreClickAction = moreClickAction,
-                onMoreClickActionChange = {
-                    moreClickAction.value = it
-                    ConfigManager.updateMoreClickAction(prefs, xposedService, it)
-                },
-                adaptiveCapabilityOverride = adaptiveCapabilityOverride,
-                spatialAudioCapabilityOverride = spatialAudioCapabilityOverride,
-                spatialSoundSwitchCapabilityOverride = spatialSoundSwitchCapabilityOverride,
-                onOpenDeviceCapabilities = { backStack.add(Screen.DeviceCapabilities) },
-                onOpenRfcommDebug = { backStack.add(Screen.RfcommDebug) },
-                hyperOsPresentationTypeId = hyperOsPresentationTypeId,
-                onHyperOsPresentationTypeIdChange = {
-                    hyperOsPresentationTypeId.value = it
-                    ConfigManager.updateHyperOsPresentationTypeId(prefs, xposedService, it)
-                    broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
-                    broadcastConfigChanged(context, "com.android.settings", commandTarget)
-                    broadcastConfigChanged(context, "com.milink.service", commandTarget)
-                    broadcastConfigChanged(context, "com.xiaomi.bluetooth", commandTarget)
-                },
-                onOpenTheme = { backStack.add(Screen.Theme) },
-                onOpenAbout = { backStack.add(Screen.About) },
-                showRestartScopeDialog = showRestartScopeDialog,
-                restartingScopes = restartingScopes,
-                onShowRestartScopeDialog = { showRestartScopeDialog = true },
-                onDismissRestartScopeDialog = { showRestartScopeDialog = false },
-                onRestartScopes = { restartScopes(it) },
-                onBackToDevicePicker = { backToDevicePicker() },
-                onOpenSystemHeadsetSettings = { openSystemHeadsetSettings() },
-                onSavePodImages = { address, name, images, clearedImages ->
-                    savePodImages(address, name, images, clearedImages)
-                },
+                state = MainTabsState(
+                    tabs = tabs,
+                    selectedTab = selectedTab,
+                    floatingBottomBar = floatingBottomBar.value,
+                    blurBottomBar = blurBottomBar.value,
+                    backdrop = backdrop,
+                    backgroundColor = backgroundColor,
+                    overlayBottomBar = overlayBottomBar,
+                    pageBottomContentPadding = pageBottomContentPadding,
+                    xposedService = xposedService,
+                    bluetoothEnabled = bluetoothState.enabled,
+                    bondedDeviceCount = bluetoothState.bondedCount,
+                    showEarphoneDetail = showEarphoneDetail,
+                    earphonePrefs = earphonePrefs.value,
+                    connectingDeviceAddress = connectingDeviceAddress,
+                    showConnectErrorDialog = showConnectErrorDialog,
+                    desktopIconHidden = desktopIconHidden.value,
+                    logLevel = logLevel.value,
+                    islandMode = islandMode.value,
+                    islandShowTimings = islandShowTimings.value,
+                    connectionPopupEnabled = connectionPopupEnabled.value,
+                    appLanguage = appLanguage.value,
+                    autoGameMode = autoGameMode.value,
+                    notificationClickAction = notificationClickAction.value,
+                    moreClickAction = moreClickAction.value,
+                    adaptiveCapabilityOverride = adaptiveCapabilityOverride.value,
+                    spatialAudioCapabilityOverride = spatialAudioCapabilityOverride.value,
+                    spatialSoundSwitchCapabilityOverride = spatialSoundSwitchCapabilityOverride.value,
+                    hyperOsPresentationTypeId = hyperOsPresentationTypeId.value,
+                    showRestartScopeDialog = showRestartScopeDialog,
+                    restartingScopes = restartingScopes,
+                    headphone = headphoneUiState,
+                ),
+                actions = MainTabsActions(
+                    onTabSelected = { selectedTab = it },
+                    onBluetoothStatusClick = { openBluetoothSettings() },
+                    onPairedBluetoothClick = { openDevicePicker() },
+                    onAncModeChange = { setAncMode(it) },
+                    onAmbientSoundLevelChange = { setAmbientSoundLevel(it) },
+                    onTransparencyVocalEnhancementChange = { setTransparencyVocalEnhancement(it) },
+                    onGameModeChange = { setGameMode(it) },
+                    onSpatialAudioModeChange = { setSpatialAudioMode(it) },
+                    onSpatialSoundSwitchChange = { setSpatialSoundSwitch(it) },
+                    onOpenEqualizer = { backStack.add(Screen.Equalizer) },
+                    onDualDeviceConnectionChange = { setDualDeviceConnection(it) },
+                    onDeviceSelected = { onDeviceSelected(it) },
+                    onConnectedDeviceClick = { onConnectedDeviceClick() },
+                    onDeviceDisconnect = { onDeviceDisconnect(it) },
+                    onDismissConnectError = HeadphoneUiStore.store::dismissSelectionError,
+                    onDesktopIconHiddenChange = {
+                        desktopIconHidden.value = it
+                        setLauncherIconHidden(context, it)
+                    },
+                    onLogLevelChange = {
+                        logLevel.value = it
+                        ConfigManager.updateLogLevel(prefs, xposedService, it)
+                        ModuleConfigContract.invalidate(context, "com.android.bluetooth")
+                        ModuleConfigContract.invalidate(context, "com.milink.service")
+                        ModuleConfigContract.invalidate(context, "com.xiaomi.bluetooth")
+                    },
+                    onIslandModeChange = {
+                        islandMode.value = it
+                        ConfigManager.updateIslandMode(prefs, xposedService, it)
+                        ModuleConfigContract.invalidate(context, "com.android.bluetooth")
+                        ModuleConfigContract.invalidate(context, "com.xiaomi.bluetooth")
+                    },
+                    onIslandShowTimingsChange = {
+                        islandShowTimings.value = it
+                        ConfigManager.updateIslandShowTimings(prefs, xposedService, it)
+                        ModuleConfigContract.invalidate(context, "com.android.bluetooth")
+                    },
+                    onConnectionPopupEnabledChange = {
+                        connectionPopupEnabled.value = it
+                        ConfigManager.updateConnectionPopupEnabled(prefs, xposedService, it)
+                        ModuleConfigContract.invalidate(context, "com.android.bluetooth")
+                    },
+                    onAppLanguageChange = {
+                        appLanguage.value = it
+                        onAppLanguageChange(it)
+                    },
+                    onAutoGameModeChange = {
+                        autoGameMode.value = it
+                        ConfigManager.updateAutoLowLatency(prefs, xposedService, it)
+                        ModuleConfigContract.invalidate(context, "com.android.bluetooth")
+                    },
+                    onNotificationClickActionChange = {
+                        notificationClickAction.value = it
+                        ConfigManager.updateNotificationClickAction(prefs, xposedService, it)
+                        ModuleConfigContract.invalidate(context, "com.xiaomi.bluetooth")
+                    },
+                    onMoreClickActionChange = {
+                        moreClickAction.value = it
+                        ConfigManager.updateMoreClickAction(prefs, xposedService, it)
+                    },
+                    onOpenDeviceCapabilities = { backStack.add(Screen.DeviceCapabilities) },
+                    onOpenRfcommDebug = { backStack.add(Screen.RfcommDebug) },
+                    onHyperOsPresentationTypeIdChange = {
+                        hyperOsPresentationTypeId.value = it
+                        ConfigManager.updateHyperOsPresentationTypeId(prefs, xposedService, it)
+                        ModuleConfigContract.invalidate(context, "com.android.bluetooth")
+                        ModuleConfigContract.invalidate(context, "com.android.settings")
+                        ModuleConfigContract.invalidate(context, "com.milink.service")
+                        ModuleConfigContract.invalidate(context, "com.xiaomi.bluetooth")
+                    },
+                    onOpenTheme = { backStack.add(Screen.Theme) },
+                    onOpenAbout = { backStack.add(Screen.About) },
+                    onShowRestartScopeDialog = { showRestartScopeDialog = true },
+                    onDismissRestartScopeDialog = { showRestartScopeDialog = false },
+                    onRestartScopes = { restartScopes(it) },
+                    onBackToDevicePicker = { backToDevicePicker() },
+                    onOpenSystemHeadsetSettings = { openSystemHeadsetSettings() },
+                    onSavePodImages = { address, name, images, clearedImages ->
+                        savePodImages(address, name, images, clearedImages)
+                    },
+                ),
             )
         }
         entry<Screen.Equalizer> {
             val equalizerScrollBehavior = MiuixScrollBehavior(rememberTopAppBarState())
-            val equalizer = displayFeatures[FeatureId.EQUALIZER.name]
+            val equalizer = headphoneUiState.feature(FeatureId.EQUALIZER.name)
+                ?.let { it.copy(writable = it.writable && commandTarget != null) }
 
             Scaffold(
                 topBar = {
@@ -800,7 +584,7 @@ fun MainUI(
                         key(commandTarget) {
                             EqualizerPage(
                                 feature = equalizer,
-                                curveState = headphoneUiState.equalizerCurve,
+                                curveState = headphoneUiState.equalizerCurve.takeIf { commandTarget != null },
                                 onPresetChange = { setEqPreset(it) },
                                 onCurveChange = { setEqCurve(it) },
                                 onPresetRename = { presetId, name -> renameEqPreset(presetId, name) },
@@ -918,9 +702,9 @@ fun MainUI(
                         onAdaptiveCapabilityOverrideChange = {
                             adaptiveCapabilityOverride.value = it
                             ConfigManager.updateAdaptiveCapabilityOverride(prefs, xposedService, it)
-                            broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
+                            ModuleConfigContract.invalidate(context, "com.android.bluetooth")
                             if (it == ConfigManager.CAPABILITY_OVERRIDE_FORCE_DISABLED &&
-                                displayAnc == NoiseControlMode.ADAPTIVE
+                                headphoneUiState.feature(FeatureId.NOISE_CONTROL.name)?.confirmed == NoiseControlMode.ADAPTIVE.name
                             ) {
                                 setAncMode(NoiseControlMode.NOISE_CANCELLATION)
                             }
@@ -929,13 +713,13 @@ fun MainUI(
                         onSpatialAudioCapabilityOverrideChange = {
                             spatialAudioCapabilityOverride.value = it
                             ConfigManager.updateSpatialAudioCapabilityOverride(prefs, xposedService, it)
-                            broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
+                            ModuleConfigContract.invalidate(context, "com.android.bluetooth")
                         },
                         spatialSoundSwitchCapabilityOverride = spatialSoundSwitchCapabilityOverride,
                         onSpatialSoundSwitchCapabilityOverrideChange = {
                             spatialSoundSwitchCapabilityOverride.value = it
                             ConfigManager.updateSpatialSoundSwitchCapabilityOverride(prefs, xposedService, it)
-                            broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
+                            ModuleConfigContract.invalidate(context, "com.android.bluetooth")
                         },
                     )
                 }
@@ -948,8 +732,8 @@ fun MainUI(
             Scaffold(
                 topBar = {
                     TopAppBar(
-                        title = "RFCOMM 调试",
-                        largeTitle = "RFCOMM 调试",
+                        title = "RFCOMM 璋冭瘯",
+                        largeTitle = "RFCOMM 璋冭瘯",
                         scrollBehavior = rfcommScrollBehavior,
                         navigationIcon = {
                             IconButton(onClick = { backStack.removeLast() }) {
@@ -1040,13 +824,4 @@ private fun setLauncherIconHidden(context: Context, hidden: Boolean) {
         PackageManager.COMPONENT_ENABLED_STATE_ENABLED
     }
     context.packageManager.setComponentEnabledSetting(component, state, PackageManager.DONT_KILL_APP)
-}
-
-private fun broadcastConfigChanged(context: Context, packageName: String, target: HeadphoneCommandTarget?) {
-    Intent(HeadphoneActionContract.ACTION_CONFIG_CHANGED).apply {
-        target?.writeTo(this)
-        setPackage(packageName)
-        addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-        context.sendIdentitySharedBroadcast(this)
-    }
 }

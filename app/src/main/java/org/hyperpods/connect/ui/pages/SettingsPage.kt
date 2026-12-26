@@ -10,8 +10,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.MutableState
-import androidx.compose.runtime.mutableStateOf
+import org.hyperpods.connect.ui.MainTabsState
+import org.hyperpods.connect.ui.MainTabsActions
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -21,7 +21,6 @@ import androidx.compose.ui.unit.dp
 import org.hyperpods.connect.R
 import org.hyperpods.connect.config.ConfigManager
 import org.hyperpods.connect.profile.DeviceProfileRepository
-import org.hyperpods.connect.ui.AppLocale
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.DropdownEntry
@@ -31,35 +30,11 @@ import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 
 @Composable
-fun SettingsPage(
+internal fun SettingsPage(
+    state: MainTabsState,
+    actions: MainTabsActions,
     modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(0.dp),
-    desktopIconHidden: MutableState<Boolean> = mutableStateOf(false),
-    onDesktopIconHiddenChange: (Boolean) -> Unit = {},
-    logLevel: MutableState<Int> = mutableStateOf(ConfigManager.LOG_LEVEL_BASIC),
-    onLogLevelChange: (Int) -> Unit = {},
-    islandMode: MutableState<Int> = mutableStateOf(ConfigManager.ISLAND_MODE_OFFICIAL),
-    onIslandModeChange: (Int) -> Unit = {},
-    islandShowTimings: MutableState<Set<Int>> = mutableStateOf(emptySet()),
-    onIslandShowTimingsChange: (Set<Int>) -> Unit = {},
-    connectionPopupEnabled: MutableState<Boolean> = mutableStateOf(true),
-    onConnectionPopupEnabledChange: (Boolean) -> Unit = {},
-    appLanguage: MutableState<Int> = mutableStateOf(AppLocale.SYSTEM),
-    onAppLanguageChange: (Int) -> Unit = {},
-    autoGameMode: MutableState<Boolean> = mutableStateOf(false),
-    onAutoGameModeChange: (Boolean) -> Unit = {},
-    notificationClickAction: MutableState<Int> = mutableStateOf(ConfigManager.NOTIFICATION_CLICK_MODULE_POPUP),
-    onNotificationClickActionChange: (Int) -> Unit = {},
-    moreClickAction: MutableState<Int> = mutableStateOf(ConfigManager.MORE_CLICK_MODULE),
-    onMoreClickActionChange: (Int) -> Unit = {},
-    adaptiveCapabilityOverride: MutableState<Int> = mutableStateOf(ConfigManager.CAPABILITY_OVERRIDE_AUTO),
-    spatialAudioCapabilityOverride: MutableState<Int> = mutableStateOf(ConfigManager.CAPABILITY_OVERRIDE_AUTO),
-    spatialSoundSwitchCapabilityOverride: MutableState<Int> = mutableStateOf(ConfigManager.CAPABILITY_OVERRIDE_AUTO),
-    onOpenDeviceCapabilities: () -> Unit = {},
-    hyperOsPresentationTypeId: MutableState<String> = mutableStateOf(ConfigManager.DEFAULT_HYPEROS_PRESENTATION_TYPE_ID),
-    onHyperOsPresentationTypeIdChange: (String) -> Unit = {},
-    onOpenTheme: () -> Unit = {},
-    onOpenAbout: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val resources = LocalResources.current
@@ -129,16 +104,16 @@ fun SettingsPage(
         ConfigManager.ISLAND_SHOW_TIMING_REMOVED to stringResource(R.string.island_show_timing_removed),
         ConfigManager.ISLAND_SHOW_TIMING_IN_CASE to stringResource(R.string.island_show_timing_in_case),
     )
-    val islandShowTimingEntries = remember(islandShowTimings.value, islandShowTimingOptions) {
+    val islandShowTimingEntries = remember(state.islandShowTimings, islandShowTimingOptions) {
         listOf(
             DropdownEntry(
                 items = islandShowTimingOptions.map { (value, text) ->
                     DropdownItem(
                         text = text,
-                        selected = value in islandShowTimings.value,
+                        selected = value in state.islandShowTimings,
                         onClick = {
-                            val selected = islandShowTimings.value
-                            onIslandShowTimingsChange(
+                            val selected = state.islandShowTimings
+                            actions.onIslandShowTimingsChange(
                                 if (value in selected) selected - value else selected + value
                             )
                         },
@@ -163,9 +138,9 @@ fun SettingsPage(
         stringResource(R.string.click_action_module),
         stringResource(R.string.click_action_system_settings),
     )
-    val adaptiveCapabilityText = capabilityOverrideLabel(adaptiveCapabilityOverride.value)
-    val spatialAudioCapabilityText = capabilityOverrideLabel(spatialAudioCapabilityOverride.value)
-    val spatialSoundCapabilityText = capabilityOverrideLabel(spatialSoundSwitchCapabilityOverride.value)
+    val adaptiveCapabilityText = capabilityOverrideLabel(state.adaptiveCapabilityOverride)
+    val spatialAudioCapabilityText = capabilityOverrideLabel(state.spatialAudioCapabilityOverride)
+    val spatialSoundCapabilityText = capabilityOverrideLabel(state.spatialSoundSwitchCapabilityOverride)
     val deviceCapabilitySummary = listOf(
         stringResource(R.string.adaptive_mode) to adaptiveCapabilityText,
         stringResource(R.string.spatial_audio) to spatialAudioCapabilityText,
@@ -188,7 +163,7 @@ fun SettingsPage(
                 BasicComponent(
                     title = stringResource(R.string.theme_title),
                     summary = stringResource(R.string.theme_color_summary),
-                    onClick = onOpenTheme,
+                    onClick = actions.onOpenTheme,
                 )
             }
         }
@@ -216,21 +191,21 @@ fun SettingsPage(
                     title = stringResource(R.string.language),
                     summary = stringResource(R.string.language_summary),
                     items = languageOptions,
-                    selectedIndex = appLanguage.value.coerceIn(languageOptions.indices),
-                    onSelectedIndexChange = { onAppLanguageChange(it) }
+                    selectedIndex = state.appLanguage.coerceIn(languageOptions.indices),
+                    onSelectedIndexChange = { actions.onAppLanguageChange(it) }
                 )
                 OverlayDropdownPreference(
                     title = stringResource(R.string.log_level),
                     summary = stringResource(R.string.log_level_summary),
                     items = logLevelOptions,
-                    selectedIndex = logLevelValues.indexOf(logLevel.value).coerceAtLeast(0),
-                    onSelectedIndexChange = { onLogLevelChange(logLevelValues[it]) }
+                    selectedIndex = logLevelValues.indexOf(state.logLevel).coerceAtLeast(0),
+                    onSelectedIndexChange = { actions.onLogLevelChange(logLevelValues[it]) }
                 )
                 SwitchPreference(
                     title = stringResource(R.string.hide_desktop_icon),
                     summary = stringResource(R.string.hide_desktop_icon_summary),
-                    checked = desktopIconHidden.value,
-                    onCheckedChange = { onDesktopIconHiddenChange(it) }
+                    checked = state.desktopIconHidden,
+                    onCheckedChange = { actions.onDesktopIconHiddenChange(it) }
                 )
             }
         }
@@ -240,16 +215,16 @@ fun SettingsPage(
                 BasicComponent(
                     title = stringResource(R.string.device_capabilities),
                     summary = deviceCapabilitySummary,
-                    onClick = onOpenDeviceCapabilities,
+                    onClick = actions.onOpenDeviceCapabilities,
                 )
                 OverlayDropdownPreference(
                     title = stringResource(R.string.island_mode),
                     summary = stringResource(R.string.island_mode_summary),
                     items = islandModeOptions,
-                    selectedIndex = islandModeValues.indexOf(islandMode.value).coerceAtLeast(0),
-                    onSelectedIndexChange = { onIslandModeChange(islandModeValues[it]) }
+                    selectedIndex = islandModeValues.indexOf(state.islandMode).coerceAtLeast(0),
+                    onSelectedIndexChange = { actions.onIslandModeChange(islandModeValues[it]) }
                 )
-                if (islandMode.value == ConfigManager.ISLAND_MODE_MODULE) {
+                if (state.islandMode == ConfigManager.ISLAND_MODE_MODULE) {
                     OverlayDropdownPreference(
                         title = stringResource(R.string.island_show_timing),
                         summary = stringResource(R.string.island_show_timing_summary),
@@ -260,28 +235,28 @@ fun SettingsPage(
                 SwitchPreference(
                     title = stringResource(R.string.connection_popup),
                     summary = stringResource(R.string.connection_popup_summary),
-                    checked = connectionPopupEnabled.value,
-                    onCheckedChange = onConnectionPopupEnabledChange,
+                    checked = state.connectionPopupEnabled,
+                    onCheckedChange = actions.onConnectionPopupEnabledChange,
                 )
                 SwitchPreference(
                     title = stringResource(R.string.auto_game_mode),
-                    checked = autoGameMode.value,
-                    onCheckedChange = { onAutoGameModeChange(it) }
+                    checked = state.autoGameMode,
+                    onCheckedChange = { actions.onAutoGameModeChange(it) }
                 )
                 OverlayDropdownPreference(
                     title = stringResource(R.string.notification_click_action),
                     summary = stringResource(R.string.notification_click_action_summary),
                     items = notificationClickActionOptions,
-                    selectedIndex = notificationClickActionValues.indexOf(notificationClickAction.value).coerceAtLeast(0),
-                    onSelectedIndexChange = { onNotificationClickActionChange(notificationClickActionValues[it]) }
+                    selectedIndex = notificationClickActionValues.indexOf(state.notificationClickAction).coerceAtLeast(0),
+                    onSelectedIndexChange = { actions.onNotificationClickActionChange(notificationClickActionValues[it]) }
                 )
-                if (notificationClickAction.value == ConfigManager.NOTIFICATION_CLICK_MODULE_POPUP) {
+                if (state.notificationClickAction == ConfigManager.NOTIFICATION_CLICK_MODULE_POPUP) {
                     OverlayDropdownPreference(
                         title = stringResource(R.string.more_click_action),
                         summary = stringResource(R.string.more_click_action_summary),
                         items = moreClickActionOptions,
-                        selectedIndex = moreClickActionValues.indexOf(moreClickAction.value).coerceAtLeast(0),
-                        onSelectedIndexChange = { onMoreClickActionChange(moreClickActionValues[it]) }
+                        selectedIndex = moreClickActionValues.indexOf(state.moreClickAction).coerceAtLeast(0),
+                        onSelectedIndexChange = { actions.onMoreClickActionChange(moreClickActionValues[it]) }
                     )
                 }
                 BasicComponent(
@@ -289,8 +264,8 @@ fun SettingsPage(
                     summary = stringResource(R.string.hyperos_presentation_type_id_summary)
                 )
                 TextField(
-                    value = hyperOsPresentationTypeId.value,
-                    onValueChange = { onHyperOsPresentationTypeIdChange(it.trim()) },
+                    value = state.hyperOsPresentationTypeId,
+                    onValueChange = { actions.onHyperOsPresentationTypeIdChange(it.trim()) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
@@ -303,7 +278,7 @@ fun SettingsPage(
                 BasicComponent(
                     title = stringResource(R.string.about),
                     summary = stringResource(R.string.app_name),
-                    onClick = onOpenAbout
+                    onClick = actions.onOpenAbout
                 )
             }
         }

@@ -12,10 +12,15 @@ import android.content.SharedPreferences
 import android.os.SystemClock
 import android.os.PowerManager
 import android.os.UserManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.launch
 import moe.chenxy.headphones.core.device.DeviceId
 import moe.chenxy.headphones.core.feature.BatteryComponent
@@ -25,7 +30,9 @@ import moe.chenxy.headphones.core.feature.HeadphoneState
 import moe.chenxy.headphones.core.feature.WearComponent
 import moe.chenxy.headphones.core.feature.NoiseControlMode as CoreNoiseControlMode
 import moe.chenxy.headphones.core.operation.FeatureCommand
+import moe.chenxy.headphones.core.operation.FailureReason
 import moe.chenxy.headphones.core.operation.OperationEvent
+import moe.chenxy.headphones.core.operation.OperationPhase
 import moe.chenxy.headphones.core.session.DisconnectCause
 import moe.chenxy.headphones.core.session.SessionState
 import moe.chenxy.headphones.engine.ConnectionRequest
@@ -45,7 +52,9 @@ import org.hyperpods.connect.utils.SystemApisUtils.setIconVisibility
 import org.hyperpods.connect.utils.miuiStrongToast.MiuiStrongToastUtil
 import org.hyperpods.connect.utils.miuiStrongToast.MiuiStrongToastUtil.cancelPodsNotificationByMiuiBt
 import org.hyperpods.connect.integration.HeadphoneBatteryPresentation
-import org.hyperpods.connect.ipc.HeadphoneActionContract
+import org.hyperpods.connect.ipc.ModuleConfigContract
+import org.hyperpods.connect.ipc.NotificationActionContract
+import org.hyperpods.connect.ipc.RfcommDiagnosticsContract
 import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.integration.BatterySlotPresentation
 
@@ -64,18 +73,10 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
     private lateinit var mPrefs: SharedPreferences
 
     private var mShowedConnectedToast = false
-    private var isConnected = false
-    private var lastTempBatt = 0
-    private lateinit var currentHeadphoneBatteryPresentation: HeadphoneBatteryPresentation
-    private var autoGameModeEnabled = false
     private var lastKnownCaseBattery = 0
     private var lastKnownCaseCharging = false
-    private var cachedDeviceName = ""
-    private var currentTopology: String? = null
-    private var canCycleNoiseControl = false
     private var currentProfileGroupId: Int? = null
-    private var receiverRegistered = false
-    private var currentWearStatus = WearStatus()
+    private var receiverContext: Context? = null
     private val rawHexSessionGate = RawHexSessionGate(BuildConfig.ALLOW_RAW_PROTOCOL_CONSOLE)
 
     private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -83,6 +84,19 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
     private var readyGeneration = -1L
     private val connectedPopupCoordinator = ConnectedPopupCoordinator()
     private val presentationController = HeadphonePresentationController(this)
+    private val notificationAncReceiver = notificationAncReceiver(
+        scope = lifecycleScope,
+        currentTarget = {
+            BluetoothProcessRuntimeHost.snapshot.value?.takeIf { it.connection is SessionState.Ready }
+                ?.let(BluetoothProcessRuntimeHost::commandTarget)
+        },
+        writableModes = { target ->
+            readySnapshot(target)?.profile?.takeIf { it.canWrite(FeatureId.NOISE_CONTROL) }
+                ?.capability(FeatureId.NOISE_CONTROL)?.allowedValues
+        },
+        confirmedMode = BluetoothProcessRuntimeHost::confirmedNoiseControl,
+        execute = { target, command -> BluetoothProcessRuntimeHost.execute(target.sessionTarget(), command) },
+    )
 
     private val broadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -93,45 +107,41 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
 
     private fun handleUIEvent(intent: Intent) {
         when (intent.action) {
-            HeadphoneActionContract.ACTION_HEADPHONE_UI_CLOSED -> {
+            RfcommDiagnosticsContract.ACTION_LOCK_ON_UI_CLOSE -> {
                 rawHexSessionGate.lock()
             }
-            HeadphoneActionContract.ACTION_AUTO_GAME_MODE_CHANGED ->
-                autoGameModeEnabled = intent.getBooleanExtra("enabled", autoGameModeEnabled)
-            HeadphoneActionContract.ACTION_CYCLE_ANC -> ownedSnapshot(intent)?.let(::cycleAnc)
-            HeadphoneActionContract.ACTION_CONFIG_CHANGED -> {
+            ModuleConfigContract.ACTION_CONFIG_CHANGED -> {
                 ConfigManager.refreshFromPrefs(mPrefs)
-                val snapshot = ownedSnapshot(intent) ?: return
-                val noise = snapshot.profile?.capability(FeatureId.NOISE_CONTROL)
-                if ("ADAPTIVE" !in noise?.allowedValues.orEmpty() &&
-                    snapshot.state.noiseControl.confirmed == CoreNoiseControlMode.ADAPTIVE
-                ) launchCommand(snapshot, FeatureCommand.SetNoiseControl(CoreNoiseControlMode.NOISE_CANCELLATION), "anc control")
+                BluetoothProcessRuntimeHost.snapshot.value?.takeIf { it.connection is SessionState.Ready }
+                    ?.let { handleBatteryChanged(it, allowConnectedPresentation = false) }
             }
-            HeadphoneActionContract.ACTION_RFCOMM_LOG_CONNECT -> {
+            RfcommDiagnosticsContract.ACTION_RFCOMM_LOG_CONNECT -> {
                 if (!RfcommLog.isEnabled()) RfcommLog.setEnabled(true, mContext)
             }
-            HeadphoneActionContract.ACTION_RFCOMM_LOG_DISCONNECT -> RfcommLog.setEnabled(false)
-            HeadphoneActionContract.ACTION_RFCOMM_LOG_CLEAR -> RfcommLog.clear()
-            HeadphoneActionContract.ACTION_RFCOMM_DEBUG_UNLOCK -> {
+            RfcommDiagnosticsContract.ACTION_RFCOMM_LOG_DISCONNECT -> RfcommLog.setEnabled(false)
+            RfcommDiagnosticsContract.ACTION_RFCOMM_LOG_CLEAR -> RfcommLog.clear()
+            RfcommDiagnosticsContract.ACTION_RFCOMM_DEBUG_UNLOCK -> {
                 val token = intent.getStringExtra(
-                    HeadphoneActionContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN,
+                    RfcommDiagnosticsContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN,
                 ).orEmpty()
-                if (rawHexSessionGate.unlock(token)) {
+                val target = ownedSnapshot(intent)?.let(BluetoothProcessRuntimeHost::commandTarget) ?: return
+                if (rawHexSessionGate.unlock(token, target)) {
                     RfcommLog.w(mContext, "RFCOMM/DEBUG", "raw HEX unlocked for this debug-page session")
                 } else {
                     RfcommLog.e(mContext, "RFCOMM/DEBUG", "raw HEX is unavailable in release builds")
                 }
             }
-            HeadphoneActionContract.ACTION_RFCOMM_DEBUG_LOCK -> {
+            RfcommDiagnosticsContract.ACTION_RFCOMM_DEBUG_LOCK -> {
                 rawHexSessionGate.lock(
-                    intent.getStringExtra(HeadphoneActionContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN),
+                    intent.getStringExtra(RfcommDiagnosticsContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN) ?: return,
                 )
                 RfcommLog.i(mContext, "RFCOMM/DEBUG", "raw HEX locked")
             }
-            HeadphoneActionContract.ACTION_RFCOMM_DEBUG_SEND -> sendDebugHex(
-                intent.getStringExtra("hex").orEmpty(),
-                intent.getStringExtra(HeadphoneActionContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN),
-            )
+            RfcommDiagnosticsContract.ACTION_RFCOMM_DEBUG_SEND -> {
+                val target = ownedSnapshot(intent)?.let(BluetoothProcessRuntimeHost::commandTarget) ?: return
+                sendDebugHex(intent.getStringExtra("hex").orEmpty(),
+                    intent.getStringExtra(RfcommDiagnosticsContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN), target)
+            }
         }
     }
 
@@ -139,7 +149,8 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
         context: Context,
         device: BluetoothDevice,
         prefs: SharedPreferences,
-    ) = connectPod(context, device, prefs, automatic = false)
+        onComplete: ((Long?, FailureReason?) -> Unit)? = null,
+    ) = connectPod(context, device, prefs, automatic = false, onComplete = onComplete)
 
     fun connectPodAutomatically(
         context: Context,
@@ -168,9 +179,10 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
         automatic: Boolean,
         profileConnected: Boolean = false,
         profileGroupId: Int? = null,
+        onComplete: ((Long?, FailureReason?) -> Unit)? = null,
     ) {
         mPrefs = prefs
-        autoGameModeEnabled = mPrefs.getBoolean("auto_game_mode", false)
+        ConfigManager.refreshFromPrefs(mPrefs)
         if (profileConnected && isCurrentProfileDevice(device, profileGroupId)) {
             if (!BluetoothProcessRuntimeHost.canConnectFromProfile(prefs, device)) return
             if (!isCurrentDevice(device)) {
@@ -184,18 +196,15 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
 
         mContext = context
 
-        if (!receiverRegistered) {
-            context.registerReceiver(broadcastReceiver, IntentFilter().apply {
-                addAction(HeadphoneActionContract.ACTION_HEADPHONE_UI_CLOSED)
-                addAction(HeadphoneActionContract.ACTION_AUTO_GAME_MODE_CHANGED)
-                addAction(HeadphoneActionContract.ACTION_CYCLE_ANC)
-                addAction(HeadphoneActionContract.ACTION_CONFIG_CHANGED)
-                addAction(HeadphoneActionContract.ACTION_RFCOMM_LOG_CONNECT)
-                addAction(HeadphoneActionContract.ACTION_RFCOMM_LOG_DISCONNECT)
-                addAction(HeadphoneActionContract.ACTION_RFCOMM_LOG_CLEAR)
-                HeadphoneActionContract.RFCOMM_DEBUG_CONTROL_ACTIONS.forEach(::addAction)
+        if (receiverContext == null) {
+            val registrationContext = context.applicationContext ?: context
+            registrationContext.registerReceiver(notificationAncReceiver, IntentFilter(NotificationActionContract.ACTION_CYCLE_ANC),
+                Context.RECEIVER_EXPORTED)
+            registrationContext.registerReceiver(broadcastReceiver, IntentFilter().apply {
+                addAction(ModuleConfigContract.ACTION_CONFIG_CHANGED)
+                RfcommDiagnosticsContract.controlActions.forEach(::addAction)
             }, Context.RECEIVER_EXPORTED)
-            receiverRegistered = true
+            receiverContext = registrationContext
         }
 
         val request = when {
@@ -204,17 +213,35 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
             else -> ConnectionRequest.EXPLICIT
         }
         lifecycleScope.launch {
-            pendingSelection.connect(device, profileGroupId) { onAdmission ->
+            suspend fun connect() = pendingSelection.connect(device, profileGroupId) { onAdmission ->
                 BluetoothProcessRuntimeHost.connectDevice(context, device, prefs, request, onAdmission)
+            }
+            if (onComplete == null) {
+                connect()
+            } else {
+                val generation = try {
+                    withTimeout(12_000L) { connect() }
+                } catch (_: TimeoutCancellationException) {
+                    onComplete(null, FailureReason.TIMEOUT)
+                    return@launch
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Log.w(TAG, "Explicit device selection failed", error)
+                    onComplete(null, FailureReason.TRANSPORT_ERROR)
+                    return@launch
+                }
+                onComplete(generation, FailureReason.NOT_SUPPORTED.takeIf { generation == null })
             }
         }
     }
 
     fun onEngineSnapshot(snapshot: HeadphoneSnapshot) {
         val current = BluetoothProcessRuntimeHost.snapshot.value ?: return
-        if (current.generationId != snapshot.generationId ||
-            current.connection is SessionState.Idle && snapshot.connection !is SessionState.Idle
+        if (current.generationId != snapshot.generationId || current.snapshotRevision != snapshot.snapshotRevision
         ) return
+        rawHexSessionGate.retain(snapshot.takeIf { it.connection is SessionState.Ready }
+            ?.let(BluetoothProcessRuntimeHost::commandTarget))
         val failure = snapshot.connection as? SessionState.Failed
         if (failure?.category == moe.chenxy.headphones.core.session.FailureCategory.UNSUPPORTED_DEVICE) return
         pendingSelection.take(snapshot.deviceId)?.let { selection ->
@@ -227,18 +254,10 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
             }
             mDevice = selection.device
             currentProfileGroupId = selection.profileGroupId
-            cachedDeviceName = selection.device.name.orEmpty()
-            isConnected = snapshot.connection !is SessionState.Idle
         }
-        if (!isConnected || !::mDevice.isInitialized ||
+        if (!::mDevice.isInitialized ||
             snapshot.deviceId != DeviceId.fromAddress(mDevice.address)
         ) return
-        val nextTopology = snapshot.profile?.topology?.name
-        val nextCanCycleNoiseControl = snapshot.profile?.canWrite(FeatureId.NOISE_CONTROL) == true
-        val nextDeviceName = snapshot.profile?.model?.takeIf(String::isNotBlank) ?: cachedDeviceName
-        currentTopology = nextTopology
-        canCycleNoiseControl = nextCanCycleNoiseControl
-        cachedDeviceName = nextDeviceName
         val notificationReady = snapshot.connection is SessionState.Ready
         if (notificationReady) {
             (mContext?.getSystemService("statusbar") as? StatusBarManager)
@@ -268,14 +287,14 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
         handleBatteryChanged(snapshot, allowConnectedPresentation)
     }
 
-    override fun onWearingChanged(previous: HeadphoneState, current: HeadphoneState) {
-        val oldWear = currentWearStatus
-        currentWearStatus = WearStatus(
-            left = current.wearing[WearComponent.LEFT]?.toPlatformWearState(),
-            right = current.wearing[WearComponent.RIGHT]?.toPlatformWearState(),
-            case = oldWear.case,
+    override fun onWearingChanged(previous: HeadphoneState, snapshot: HeadphoneSnapshot) {
+        fun timing(component: WearComponent) = islandShowTimingForChange(
+            previous.wearing[component]?.toPlatformWearState(),
+            snapshot.state.wearing[component]?.toPlatformWearState(),
         )
-        showIslandForWearStatusChange(oldWear, currentWearStatus)
+        if (setOfNotNull(timing(WearComponent.LEFT), timing(WearComponent.RIGHT)).any(::shouldShowIsland)) {
+            MiuiStrongToastUtil.showPodsBatteryToastByMiuiBt(mContext ?: return, batteryPresentation(snapshot))
+        }
     }
 
     override fun onReady(snapshot: HeadphoneSnapshot, enteringReady: Boolean) {
@@ -283,13 +302,16 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
             readyGeneration = snapshot.generationId
             Log.d(TAG, "engine session ready generation=${snapshot.generationId}")
             RfcommLog.i(mContext, TAG, "session ready generation=${snapshot.generationId}")
-            if (autoGameModeEnabled) {
+            if (ConfigManager.current().autoLowLatencyEnabled) {
                 val target = BluetoothProcessRuntimeHost.commandTarget(snapshot)
                 lifecycleScope.launch {
                     enableGameModeOnConnect(
                         target = target,
-                        readReady = ::readySnapshot,
-                        execute = { BluetoothProcessRuntimeHost.execute(it, FeatureCommand.SetLowLatency(true)) },
+                        snapshotRevision = snapshot.snapshotRevision,
+                        readReady = { target ->
+                            readySnapshot(target)?.takeIf { ConfigManager.current().autoLowLatencyEnabled }
+                        },
+                        execute = BluetoothProcessRuntimeHost::enableLowLatency,
                         refresh = { BluetoothProcessRuntimeHost.refresh(it, setOf(FeatureId.LOW_LATENCY)) },
                     )
                 }
@@ -306,34 +328,31 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
             moe.chenxy.headphones.core.feature.WearState.UNKNOWN -> WearState.DISCONNECTED
         }
 
-    fun disconnectedPod(context: Context, device: BluetoothDevice) {
+    fun disconnectedPod(context: Context, device: BluetoothDevice, expectedGeneration: Long? = null) {
         val id = DeviceId.fromAddress(device.address)
+        val current = BluetoothProcessRuntimeHost.snapshot.value
+        if (expectedGeneration != null && current?.generationId != expectedGeneration) return
         pendingSelection.take(id)
-        if (BluetoothProcessRuntimeHost.snapshot.value?.deviceId != id) {
+        if (current?.deviceId != id) {
             cancelPodsNotificationByMiuiBt(context, device)
             return
         }
-        isConnected = false
-        BluetoothProcessRuntimeHost.disconnectAsync(DisconnectCause.REQUESTED)
+        rawHexSessionGate.lock()
+        BluetoothProcessRuntimeHost.disconnectAsync(DisconnectCause.REQUESTED,
+            expectedGeneration?.let { SessionTarget(id, it) })
         (context.getSystemService("statusbar") as? StatusBarManager)
             ?.setIconVisibility("wireless_headset", false)
 
         cancelPodsNotificationByMiuiBt(context, device)
-        mContext?.let {
-            if (receiverRegistered) {
-                it.unregisterReceiver(broadcastReceiver)
-                receiverRegistered = false
-            }
+        receiverContext?.let {
+            it.unregisterReceiver(notificationAncReceiver)
+            it.unregisterReceiver(broadcastReceiver)
+            receiverContext = null
         }
         mShowedConnectedToast = false
-        currentWearStatus = WearStatus()
         lastKnownCaseBattery = 0
         lastKnownCaseCharging = false
-        cachedDeviceName = ""
-        currentTopology = null
-        canCycleNoiseControl = false
         currentProfileGroupId = null
-        readyGeneration = -1L
         presentationController.reset()
         mContext = null
     }
@@ -359,14 +378,13 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
 
     @SuppressLint("MissingPermission")
     private fun isCurrentProfileDevice(device: BluetoothDevice, profileGroupId: Int?): Boolean {
-        if (!isConnected || !::mDevice.isInitialized) return false
+        if (!hasSelectedDevice()) return false
         if (mDevice.address.equals(device.address, ignoreCase = true)) return true
         return profileGroupId != null && currentProfileGroupId == profileGroupId
     }
 
     private fun clearConnectedNotification(connection: SessionState) {
         val generation = readyGeneration
-        readyGeneration = -1L
         mShowedConnectedToast = false
         mContext?.let { cancelPodsNotificationByMiuiBt(it, mDevice) }
         Log.d(TAG, "cancel connected notification: generation=$generation state=$connection")
@@ -380,8 +398,10 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
     private fun maybeShowConnectedPopup(snapshot: HeadphoneSnapshot, enteringReady: Boolean) {
         val context = mContext ?: return
         val candidate = connectedPopupCoordinator.claim(
+            snapshotRevision = snapshot.snapshotRevision,
+            hostInstanceId = BluetoothProcessRuntimeHost.hostInstanceId,
             enabled = ConfigManager.connectionPopupEnabled(),
-            transportConnected = isConnected,
+            transportConnected = snapshot.connection is SessionState.Ready,
             protocolReady = snapshot.connection is SessionState.Ready,
             readyEdge = enteringReady,
             generationId = snapshot.generationId,
@@ -401,9 +421,9 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
             putExtra("android.bluetooth.device.extra.DEVICE", mDevice)
             putExtra(ConnectedPopupContract.EXTRA_FORCE_MODULE_POPUP, true)
             putExtra(ConnectedPopupContract.EXTRA_CONNECTION_EDGE_POPUP, true)
-            putExtra(ConnectedPopupContract.EXTRA_EXPECTED_HOST, BluetoothProcessRuntimeHost.hostInstanceId)
+            putExtra(ConnectedPopupContract.EXTRA_EXPECTED_HOST, candidate.hostInstanceId)
             putExtra(ConnectedPopupContract.EXTRA_EXPECTED_GENERATION, candidate.generationId)
-            putExtra(ConnectedPopupContract.EXTRA_EXPECTED_EMITTED_AT, snapshot.emittedAtMillis)
+            putExtra(ConnectedPopupContract.EXTRA_EXPECTED_REVISION, candidate.snapshotRevision)
             putExtra(ConnectedPopupContract.EXTRA_EXPECTED_DEVICE_ID, candidate.deviceId)
             putExtra(ConnectedPopupContract.EXTRA_EXPECTED_ADDRESS, candidate.address)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -428,7 +448,12 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
     }
 
     fun isCurrentDevice(device: BluetoothDevice): Boolean =
-        ::mDevice.isInitialized && mDevice.address == device.address && isConnected
+        hasSelectedDevice() && mDevice.address.equals(device.address, ignoreCase = true)
+
+    private fun hasSelectedDevice(): Boolean = ::mDevice.isInitialized &&
+        BluetoothProcessRuntimeHost.snapshot.value?.let {
+            it.deviceId == DeviceId.fromAddress(mDevice.address) && it.connection !is SessionState.Idle
+        } == true
 
     private fun ownedSnapshot(intent: Intent): HeadphoneSnapshot? {
         val target = HeadphoneCommandTarget.readFrom(intent)?.takeIf { it.isValid } ?: return null
@@ -442,33 +467,9 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
 
     private fun HeadphoneCommandTarget.sessionTarget() = SessionTarget(DeviceId(deviceId), generationId)
 
-    private fun launchCommand(snapshot: HeadphoneSnapshot, command: FeatureCommand, reason: String) {
-        val target = BluetoothProcessRuntimeHost.commandTarget(snapshot)
-        lifecycleScope.launch {
-            if (readySnapshot(target) == null) return@launch
-            val result = BluetoothProcessRuntimeHost.execute(target.sessionTarget(), command)
-            if (!result.succeeded) Log.w(TAG, "$reason failed: ${result.failure} ${result.detail.orEmpty()}")
-        }
-    }
-
-    private fun cycleAnc(snapshot: HeadphoneSnapshot) {
-        val capability = snapshot.profile?.capability(FeatureId.NOISE_CONTROL) ?: return
-        if (snapshot.profile?.canWrite(FeatureId.NOISE_CONTROL) != true) return
-        val cycle = listOf(
-            CoreNoiseControlMode.NOISE_CANCELLATION, CoreNoiseControlMode.ADAPTIVE,
-            CoreNoiseControlMode.TRANSPARENCY, CoreNoiseControlMode.OFF,
-        ).filter { it.name in capability.allowedValues }
-        if (cycle.isEmpty()) return
-        val confirmed = snapshot.state.noiseControl.confirmed
-        val current = cycle.indexOf(confirmed).takeIf { it >= 0 }
-            ?: if (confirmed?.name?.startsWith("NOISE_CANCELLATION_") == true)
-                cycle.indexOf(CoreNoiseControlMode.NOISE_CANCELLATION) else -1
-        launchCommand(snapshot, FeatureCommand.SetNoiseControl(cycle[(current + 1) % cycle.size]), "anc control")
-    }
-
     @OptIn(ExperimentalStdlibApi::class)
-    fun sendDebugHex(hex: String, sessionToken: String? = null) {
-        if (!rawHexSessionGate.canSend(sessionToken)) {
+    private fun sendDebugHex(hex: String, sessionToken: String?, target: HeadphoneCommandTarget) {
+        if (!rawHexSessionGate.canSend(sessionToken, target)) {
             RfcommLog.e(mContext, "RFCOMM/DEBUG", "raw HEX denied: unlock it first")
             return
         }
@@ -482,77 +483,49 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
         val bytes = normalized.hexToByteArray()
         lifecycleScope.launch {
             RfcommLog.i(mContext, "RFCOMM/DEBUG", "send ${bytes.size} bytes")
-            if (!BluetoothProcessRuntimeHost.sendDebugFrame(bytes)) {
+            if (!BluetoothProcessRuntimeHost.sendDebugFrame(target, bytes) { rawHexSessionGate.canSend(sessionToken, target) }) {
                 RfcommLog.e(mContext, "RFCOMM/DEBUG", "raw HEX denied: no active debug session")
             }
         }
     }
 
-    private fun handleBatteryChanged(snapshot: HeadphoneSnapshot, allowConnectedPresentation: Boolean) {
-        val result = snapshot.state.batteries
-        val leftState = result[BatteryComponent.LEFT] ?: result[BatteryComponent.SINGLE]
-        val singleState = result[BatteryComponent.SINGLE]
-        val rightState = result[BatteryComponent.RIGHT]
-        val caseState = result[BatteryComponent.CASE]
-        val left = BatterySlotPresentation(leftState?.level ?: 0, leftState?.charging == true, leftState != null, 0)
-        val right = BatterySlotPresentation(rightState?.level ?: 0, rightState?.charging == true, rightState != null, 0)
-        val case = if (caseState != null) {
-            lastKnownCaseBattery = caseState.level
-            lastKnownCaseCharging = caseState.charging
-            BatterySlotPresentation(caseState.level, caseState.charging, true, 0)
-        } else {
-            BatterySlotPresentation(lastKnownCaseBattery, lastKnownCaseCharging, false, 0)
+    private fun batteryPresentation(snapshot: HeadphoneSnapshot): HeadphoneBatteryPresentation {
+        val batteries = snapshot.state.batteries
+        fun slot(component: BatteryComponent) = batteries[component]?.let {
+            BatterySlotPresentation(it.level, it.charging, true)
         }
-        val shouldShowToast = allowConnectedPresentation && !mShowedConnectedToast
-        if (!allowConnectedPresentation) mShowedConnectedToast = true
-        if (shouldShowToast) {
-            val valid = (left.isConnected && left.battery > 0) ||
-                (right.isConnected && right.battery > 0)
-            if (!valid) return
-        }
-        val battery = HeadphoneBatteryPresentation(
-            left = left,
-            right = right,
-            case = case,
-            single = singleState?.let {
-                BatterySlotPresentation(it.level, it.charging, true, 0)
-            },
-            deviceName = cachedDeviceName,
-            topology = currentTopology,
-            canCycleNoiseControl = canCycleNoiseControl,
+        return HeadphoneBatteryPresentation(
+            left = slot(BatteryComponent.LEFT) ?: slot(BatteryComponent.SINGLE),
+            right = slot(BatteryComponent.RIGHT),
+            case = slot(BatteryComponent.CASE)
+                ?: BatterySlotPresentation(lastKnownCaseBattery, lastKnownCaseCharging),
+            single = slot(BatteryComponent.SINGLE),
+            deviceName = snapshot.profile?.model?.takeIf(String::isNotBlank) ?: mDevice.name.orEmpty(),
+            topology = snapshot.profile?.topology?.name,
+            canCycleNoiseControl = snapshot.profile?.canWrite(FeatureId.NOISE_CONTROL) == true,
         )
-        currentHeadphoneBatteryPresentation = battery
-        if (shouldShowToast) {
+    }
+
+    private fun handleBatteryChanged(snapshot: HeadphoneSnapshot, allowConnectedPresentation: Boolean) {
+        val context = mContext ?: return
+        if (!hasSelectedDevice() || snapshot.deviceId != DeviceId.fromAddress(mDevice.address)) return
+        snapshot.state.batteries[BatteryComponent.CASE]?.let {
+            lastKnownCaseBattery = it.level
+            lastKnownCaseCharging = it.charging
+        }
+        val battery = batteryPresentation(snapshot)
+        val levels = listOfNotNull(battery.left?.battery, battery.right?.battery)
+        if (allowConnectedPresentation && !mShowedConnectedToast) {
+            if (levels.none { it > 0 }) return
             if (shouldShowIsland(ConfigManager.ISLAND_SHOW_TIMING_CONNECTED)) {
-                MiuiStrongToastUtil.showPodsBatteryToastByMiuiBt(mContext!!, battery, mDevice)
+                MiuiStrongToastUtil.showPodsBatteryToastByMiuiBt(context, battery, mDevice)
             }
             mShowedConnectedToast = true
         }
         MiuiStrongToastUtil.showPodsNotificationByMiuiBt(
-            mContext!!, battery, mDevice, BluetoothProcessRuntimeHost.commandTarget(snapshot),
+            context, battery, mDevice, BluetoothProcessRuntimeHost.commandTarget(snapshot),
         )
-        lastTempBatt = when {
-            left.isConnected && right.isConnected -> minOf(left.battery, right.battery)
-            left.isConnected -> left.battery
-            right.isConnected -> right.battery
-            else -> SystemApisUtils.BATTERY_LEVEL_UNKNOWN
-        }
-        setRegularBatteryLevel(lastTempBatt)
-    }
-
-    private fun showIslandForWearStatusChange(previous: WearStatus, current: WearStatus) {
-        if (!::currentHeadphoneBatteryPresentation.isInitialized) return
-        val changes = setOfNotNull(
-            islandShowTimingForChange(previous.left, current.left),
-            islandShowTimingForChange(previous.right, current.right),
-            islandShowTimingForChange(previous.case, current.case),
-        )
-        if (changes.any(::shouldShowIsland)) {
-            MiuiStrongToastUtil.showPodsBatteryToastByMiuiBt(
-                mContext ?: return,
-                currentHeadphoneBatteryPresentation,
-            )
-        }
+        setRegularBatteryLevel(levels.minOrNull() ?: SystemApisUtils.BATTERY_LEVEL_UNKNOWN)
     }
 
     private fun shouldShowIsland(timing: Int) =
@@ -576,21 +549,58 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
 
 }
 
+internal fun notificationAncReceiver(
+    scope: CoroutineScope,
+    currentTarget: () -> HeadphoneCommandTarget?,
+    writableModes: (HeadphoneCommandTarget) -> Collection<String>?,
+    confirmedMode: suspend (HeadphoneCommandTarget) -> CoreNoiseControlMode?,
+    execute: suspend (HeadphoneCommandTarget, FeatureCommand.SetNoiseControl) -> Unit,
+): BroadcastReceiver {
+    val cycleMutex = Mutex()
+    return object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (!isSentFrom(IpcSenderPolicy.xiaomiBluetoothOnly)) return
+            val target = intent?.let { NotificationActionContract.cycleTarget(it, currentTarget()) } ?: return
+            scope.launch {
+                cycleMutex.withLock {
+                    val allowed = writableModes(target) ?: return@withLock
+                    val confirmed = confirmedMode(target) ?: return@withLock
+                    val next = nextNotificationNoiseMode(confirmed, allowed) ?: return@withLock
+                    if (currentTarget() == target) execute(target, FeatureCommand.SetNoiseControl(next))
+                }
+            }
+        }
+    }
+}
+
 
 internal suspend fun enableGameModeOnConnect(
     target: HeadphoneCommandTarget,
+    snapshotRevision: Long,
     readReady: (HeadphoneCommandTarget) -> HeadphoneSnapshot?,
-    execute: suspend (SessionTarget) -> moe.chenxy.headphones.core.operation.OperationResult,
+    execute: suspend (SessionTarget, Long) -> moe.chenxy.headphones.core.operation.OperationResult,
     refresh: suspend (SessionTarget) -> Unit,
     wait: suspend (Long) -> Unit = { delay(it) },
 ) {
     val session = SessionTarget(DeviceId(target.deviceId), target.generationId)
     wait(500)
-    repeat(3) { attempt ->
-        val snapshot = readReady(target) ?: return
-        if (snapshot.state.lowLatency.confirmed == true) return
-        if (execute(session).succeeded || readReady(target) == null) return
-        refresh(session)
-        if (attempt < 2) wait(if (attempt == 0) 700 else 1_500)
-    }
+    val snapshot = readReady(target) ?: return
+    if (snapshot.snapshotRevision != snapshotRevision || snapshot.state.lowLatency.confirmed == true) return
+    val result = execute(session, snapshotRevision)
+    if (result.phase == OperationPhase.TIMED_OUT && readReady(target) != null) refresh(session)
+}
+
+
+internal fun nextNotificationNoiseMode(
+    confirmed: CoreNoiseControlMode,
+    allowedModes: Collection<String>,
+): CoreNoiseControlMode? {
+    val cycle = listOf(
+        CoreNoiseControlMode.NOISE_CANCELLATION, CoreNoiseControlMode.ADAPTIVE,
+        CoreNoiseControlMode.TRANSPARENCY, CoreNoiseControlMode.OFF,
+    ).filter { it.name in allowedModes }
+    if (cycle.isEmpty()) return null
+    val active = if (confirmed.name.startsWith("NOISE_CANCELLATION_")) CoreNoiseControlMode.NOISE_CANCELLATION
+        else confirmed
+    return cycle[(cycle.indexOf(active) + 1) % cycle.size]
 }

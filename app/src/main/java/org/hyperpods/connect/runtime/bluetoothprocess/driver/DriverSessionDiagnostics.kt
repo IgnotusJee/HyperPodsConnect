@@ -7,6 +7,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import moe.chenxy.headphones.core.driver.HeadphoneSession
+import moe.chenxy.headphones.core.transport.TransportWriteResult
 import moe.chenxy.headphones.protocol.oppo.session.OppoSession
 import moe.chenxy.headphones.protocol.oppo.session.OppoSessionEvent
 import moe.chenxy.headphones.protocol.sony.frame.TandemCodec
@@ -17,10 +18,9 @@ import org.hyperpods.connect.pods.RfcommLog
 
 /** Vendor diagnostics kept beside the driver catalog, outside presentation code. */
 object DriverSessionDiagnostics {
-    suspend fun sendDebugFrame(session: HeadphoneSession?, bytes: ByteArray): Boolean {
+    suspend fun sendDebugFrame(session: HeadphoneSession?, bytes: ByteArray, mayWrite: () -> Boolean): Boolean {
         val vendorSession = session as? OppoSession ?: return false
-        vendorSession.sendDebugFrame(bytes)
-        return true
+        return vendorSession.sendDebugFrame(bytes, mayWrite) is TransportWriteResult.Written
     }
 
     fun attach(

@@ -21,18 +21,20 @@ import org.hyperpods.connect.utils.SystemApisUtils.cancelAsUser
 import org.hyperpods.connect.utils.SystemApisUtils.notifyAsUser
 import org.hyperpods.connect.config.ConfigManager
 import org.hyperpods.connect.integration.HeadphoneBatteryPresentation
-import org.hyperpods.connect.ipc.HeadphoneActionContract
+import org.hyperpods.connect.ipc.NotificationActionContract
 import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.R
 import org.hyperpods.connect.integration.NotificationBatteryComponent
 import org.hyperpods.connect.integration.toNotificationProjection
 import org.hyperpods.connect.ipc.IpcSenderPolicy
 import org.hyperpods.connect.ipc.isSentFrom
+import org.hyperpods.connect.ipc.sendIdentitySharedBroadcast
 
 @SuppressLint("MissingPermission")
 object MiBluetoothToastHook : HookContext() {
 
     override fun onHook() {
+        var ancTapRegistered = false
         fun deleteIntent(context: Context, bluetoothDevice: BluetoothDevice): PendingIntent? {
             val intent = Intent("com.android.bluetooth.headset.notification.cancle")
             intent.putExtra("android.bluetooth.device.extra.DEVICE", bluetoothDevice)
@@ -96,11 +98,7 @@ object MiBluetoothToastHook : HookContext() {
                     PendingIntent.getBroadcast(context, 0, intent, 201326592)
                 )
                 // 循环切换降噪模式，指定 package 确保广播路由到 com.android.bluetooth 进程
-                val ancCycleIntent = Intent(HeadphoneActionContract.ACTION_CYCLE_ANC)
-                ancCycleIntent.setPackage("com.android.bluetooth")
-                ancCycleIntent.setIdentifier(target.intentIdentifier())
-                target.writeTo(ancCycleIntent)
-                ancCycleIntent.putExtra("device_name", notificationTitle)
+                val ancCycleIntent = NotificationActionContract.notificationTapIntent(target)
                 val headsetBitmap = PodImageLoader.loadNotificationBitmap(context, prefs, address)
                     ?: BitmapFactory.decodeResource(moduleContext.resources, R.drawable.img_box)
                 if (headsetBitmap == null) {
@@ -163,7 +161,7 @@ object MiBluetoothToastHook : HookContext() {
                                 val ancAction = Notification.Action.Builder(
                                     Icon.createWithResource(context, android.R.drawable.ic_lock_silent_mode),
                                     ancLabel,
-                                    PendingIntent.getBroadcast(context, 1, ancCycleIntent, 201326592)
+                                    PendingIntent.getBroadcast(context, 1, ancCycleIntent, PendingIntent.FLAG_IMMUTABLE)
                                 ).build()
                                 action = createAction("key_anc_cycle", ancAction)
                                 actionTitle = ancLabel
@@ -234,6 +232,12 @@ object MiBluetoothToastHook : HookContext() {
 
         hookConstructorAfter(findConstructorByParamCount("com.android.bluetooth.ble.app.MiuiBluetoothNotification", 2)) {
             val context = getObjectField(instance, "mContext") as Context
+            synchronized(this@MiBluetoothToastHook) {
+                if (!ancTapRegistered) {
+                    registerNotificationAncTapReceiver(context.applicationContext ?: context)
+                    ancTapRegistered = true
+                }
+            }
 
                     val broadcastReceiver = object : BroadcastReceiver() {
                         override fun onReceive(p0: Context?, p1: Intent?) {
@@ -274,4 +278,12 @@ object MiBluetoothToastHook : HookContext() {
         }
     }
 
+}
+
+internal fun registerNotificationAncTapReceiver(context: Context) {
+    context.registerReceiver(object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            NotificationActionContract.forwardTap(intent)?.let(context::sendIdentitySharedBroadcast)
+        }
+    }, IntentFilter(NotificationActionContract.ACTION_NOTIFICATION_TAP), Context.RECEIVER_NOT_EXPORTED)
 }

@@ -24,6 +24,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import org.hyperpods.connect.ui.state.HeadphoneUiStore
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -41,7 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.hyperpods.connect.BuildConfig
-import org.hyperpods.connect.ipc.HeadphoneActionContract
+import org.hyperpods.connect.ipc.RfcommDiagnosticsContract
 import org.hyperpods.connect.ipc.IpcSenderPolicy
 import org.hyperpods.connect.ipc.isSentFrom
 import org.hyperpods.connect.ipc.sendIdentitySharedBroadcast
@@ -70,15 +72,16 @@ fun RfcommDebugPage(
     val context = LocalContext.current
     val logs = remember { mutableStateListOf<RfcommDebugLogEntry>() }
     val listState = rememberLazyListState()
-    var hexInput by remember { mutableStateOf("") }
-    var rawHexUnlocked by remember { mutableStateOf(false) }
-    val rawHexSessionToken = remember { UUID.randomUUID().toString() }
+    val target = HeadphoneUiStore.state.collectAsState().value.commandTarget()
+    var hexInput by remember(target) { mutableStateOf("") }
+    var rawHexUnlocked by remember(target) { mutableStateOf(false) }
+    val rawHexSessionToken = remember(target) { UUID.randomUUID().toString() }
 
     DisposableEffect(context) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (!isSentFrom(IpcSenderPolicy.bluetoothOnly)) return
-                if (intent?.action != HeadphoneActionContract.ACTION_RFCOMM_LOG) return
+                if (intent?.action != RfcommDiagnosticsContract.ACTION_RFCOMM_LOG) return
                 logs.add(
                     RfcommDebugLogEntry(
                         level = intent.getStringExtra("level").orEmpty().ifBlank { "D" },
@@ -90,21 +93,26 @@ fun RfcommDebugPage(
                 while (logs.size > MAX_LOGS) logs.removeAt(0)
             }
         }
-        context.registerReceiver(receiver, IntentFilter(HeadphoneActionContract.ACTION_RFCOMM_LOG), Context.RECEIVER_EXPORTED)
-        context.sendRfcommDebugBroadcast(HeadphoneActionContract.ACTION_RFCOMM_LOG_CONNECT)
+        context.registerReceiver(receiver, IntentFilter(RfcommDiagnosticsContract.ACTION_RFCOMM_LOG), Context.RECEIVER_EXPORTED)
+        context.sendRfcommDebugBroadcast(RfcommDiagnosticsContract.ACTION_RFCOMM_LOG_CONNECT)
         onDispose {
-            context.sendRfcommDebugBroadcast(HeadphoneActionContract.ACTION_RFCOMM_DEBUG_LOCK) {
-                putExtra(HeadphoneActionContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN, rawHexSessionToken)
-            }
-            context.sendRfcommDebugBroadcast(HeadphoneActionContract.ACTION_RFCOMM_LOG_DISCONNECT)
+            context.sendRfcommDebugBroadcast(RfcommDiagnosticsContract.ACTION_RFCOMM_LOG_DISCONNECT)
             context.unregisterReceiver(receiver)
+        }
+    }
+
+    DisposableEffect(context, rawHexSessionToken) {
+        onDispose {
+            context.sendRfcommDebugBroadcast(RfcommDiagnosticsContract.ACTION_RFCOMM_DEBUG_LOCK) {
+                putExtra(RfcommDiagnosticsContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN, rawHexSessionToken)
+            }
         }
     }
 
     LaunchedEffect(clearRequest) {
         if (clearRequest > 0) {
             logs.clear()
-            context.sendRfcommDebugBroadcast(HeadphoneActionContract.ACTION_RFCOMM_LOG_CLEAR)
+            context.sendRfcommDebugBroadcast(RfcommDiagnosticsContract.ACTION_RFCOMM_LOG_CLEAR)
         }
     }
 
@@ -145,9 +153,11 @@ fun RfcommDebugPage(
 
         when {
             !BuildConfig.ALLOW_RAW_PROTOCOL_CONSOLE -> RawHexUnavailableCard()
-            !rawHexUnlocked -> RawHexUnlockCard {
-                context.sendRfcommDebugBroadcast(HeadphoneActionContract.ACTION_RFCOMM_DEBUG_UNLOCK) {
-                    putExtra(HeadphoneActionContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN, rawHexSessionToken)
+            !rawHexUnlocked -> RawHexUnlockCard(enabled = target != null) {
+                val current = target ?: return@RawHexUnlockCard
+                context.sendRfcommDebugBroadcast(RfcommDiagnosticsContract.ACTION_RFCOMM_DEBUG_UNLOCK) {
+                    current.writeTo(this)
+                    putExtra(RfcommDiagnosticsContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN, rawHexSessionToken)
                 }
                 rawHexUnlocked = true
             }
@@ -164,9 +174,10 @@ fun RfcommDebugPage(
                 TextButton(
                     text = "发送",
                     onClick = {
-                        context.sendRfcommDebugBroadcast(HeadphoneActionContract.ACTION_RFCOMM_DEBUG_SEND) {
+                        context.sendRfcommDebugBroadcast(RfcommDiagnosticsContract.ACTION_RFCOMM_DEBUG_SEND) {
+                            (target ?: return@sendRfcommDebugBroadcast).writeTo(this)
                             putExtra("hex", hexInput)
-                            putExtra(HeadphoneActionContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN, rawHexSessionToken)
+                            putExtra(RfcommDiagnosticsContract.EXTRA_RFCOMM_DEBUG_SESSION_TOKEN, rawHexSessionToken)
                         }
                         hexInput = ""
                     },
@@ -178,7 +189,7 @@ fun RfcommDebugPage(
 }
 
 @Composable
-private fun RawHexUnlockCard(onUnlock: () -> Unit) {
+private fun RawHexUnlockCard(enabled: Boolean, onUnlock: () -> Unit) {
     Card {
         Column(
             modifier = Modifier.fillMaxWidth().padding(16.dp),
@@ -192,6 +203,7 @@ private fun RawHexUnlockCard(onUnlock: () -> Unit) {
             TextButton(
                 text = "本次页面会话解锁",
                 onClick = onUnlock,
+                enabled = enabled,
                 colors = ButtonDefaults.textButtonColorsPrimary(),
             )
         }

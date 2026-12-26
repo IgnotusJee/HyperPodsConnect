@@ -1,5 +1,6 @@
 package org.hyperpods.connect.ipc
 
+import org.hyperpods.connect.ui.state.acceptFixture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -88,7 +89,7 @@ class ThirdVendorIntegrationTest {
         fun receive(snapshot: HeadphoneSnapshot): HeadphoneSnapshotPayload {
             val payload = HeadphoneSnapshotPayload.from(snapshot, "host-test")
             val decoded = checkNotNull(HeadphoneIpcCodec.decodeSnapshot(HeadphoneIpcCodec.encodeSnapshot(payload)))
-            assertTrue(store.accept(decoded))
+            assertTrue(store.acceptFixture(decoded))
             return decoded
         }
         var sequence = 0

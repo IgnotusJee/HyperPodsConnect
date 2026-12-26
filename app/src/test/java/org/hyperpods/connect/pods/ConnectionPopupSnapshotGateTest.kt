@@ -9,10 +9,11 @@ class ConnectionPopupSnapshotGateTest {
         hostInstanceId = "old-host",
         deviceId = "sony-group-1",
         generationId = 3,
-        emittedAtMillis = 200,
+        snapshotRevision = 200,
         address = "AA:AA:AA:AA:AA:01",
         memberAddresses = setOf("AA:AA:AA:AA:AA:02"),
         connected = true,
+        ownershipVerified = true,
     )
 
     @Test
@@ -55,6 +56,15 @@ class ConnectionPopupSnapshotGateTest {
         )
     }
 
+    @Test
+    fun `older revision or invalidated ownership never presents an automatic popup`() {
+        val old = expected.copy(snapshotRevision = 99)
+        assertEquals(ConnectionPopupSnapshotDecision.WAIT, decide(old))
+        assertEquals(ConnectionPopupSnapshotDecision.DISMISS, decide(old, currentlyShown = true))
+        assertEquals(ConnectionPopupSnapshotDecision.DISMISS,
+            decide(expected.copy(ownershipVerified = false), currentlyShown = true))
+    }
+
     private fun decide(
         state: HeadphonePresentationState,
         currentlyShown: Boolean = false,
@@ -64,7 +74,7 @@ class ConnectionPopupSnapshotGateTest {
         currentlyShown = currentlyShown,
         expectedHost = "old-host",
         expectedGeneration = 3,
-        expectedEmittedAtMillis = 100,
+        expectedRevision = 100,
         expectedDeviceId = "sony-group-1",
         expectedAddress = address,
         state = state,
