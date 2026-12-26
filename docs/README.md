@@ -15,26 +15,25 @@
 
 历史展示验证覆盖三款耳机的官方图片缓存与 Settings 显示、Air5s 的 MiLink 卡片和官方岛，以及 LinkBuds S 的单次解锁亮屏连接弹窗。LinkBuds S 的快照已送达 MiLink，单独重启 MiLink 时蓝牙连接与 Ready 会话均保持；重启后的快照恢复、最终卡片渲染与详情点击仍待验证。跨设备弹窗、锁屏、横屏、通话和快速重连矩阵仍待闭环。见[图片记录](archive/PHASE15_DEVICE_ARTWORK.md)、[HyperOS 3 实机回归](reverse-engineering/HYPEROS3_ROM_API_ANALYSIS.md)和 [MiLink 与弹窗记录](archive/PHASE16_MILINK_POPUP.md)。
 
-## v2 Phase 1–2 离线证据
+## v2 Phase 1–3 离线证据
 
 | 证据 | 已有覆盖 |
 | --- | --- |
 | APK 静态核对 | Xiaomi 13 Pro 提取的 HyperOS 4 APK 确认三参空间音频 setter、11 参 HeadsetInfo、setMiRingVisible 和 MiLink 操作状态码语义。样本版本、哈希和符号见 [v2 审计](v2/PROJECT_AUDIT_AND_HYPEROS4_RESEARCH.md)。 |
-| Phase 1 JVM 测试 | 覆盖精确会话目标和重连代次、迟到 GATT I/O 失败隔离、MiLink 签名和状态码、卡片解绑还原及图片访问和精确匹配。见[会话测试](../core/src/test/kotlin/moe/chenxy/headphones/engine/HeadphoneSessionManagerTest.kt)、[GATT 测试](../transport/android/src/test/kotlin/moe/chenxy/headphones/transport/android/GattTransportTest.kt)、[MiLink 契约测试](../app/src/test/java/org/hyperpods/connect/hook/milink/MiLinkPhase1ContractTest.kt)和[图片访问测试](../app/src/test/java/org/hyperpods/connect/config/PodImageAccessTest.kt)。 |
-| Phase 2 静态与 JVM 测试 | 会话编排已并入 core。第三厂商测试 Provider 经注册贯通核心、IPC 与共享 UI。OPPO 与 Sony 会话测试覆盖同链路命令串行、回读和失败路径。见[第三厂商测试](../app/src/test/java/org/hyperpods/connect/ipc/ThirdVendorIntegrationTest.kt)、[OPPO 会话测试](../protocol/oppo/src/test/kotlin/moe/chenxy/headphones/protocol/oppo/OppoSessionTest.kt)和 [Sony 会话测试](../protocol/sony/src/test/kotlin/moe/chenxy/headphones/protocol/sony/SonySessionTest.kt)。 |
+| Phase 1 JVM / Robolectric 测试 | 覆盖精确会话目标和重连代次、迟到 GATT I/O 失败隔离、MiLink 签名和状态码、卡片解绑还原及图片访问和精确匹配。见[会话测试](../core/src/test/kotlin/moe/chenxy/headphones/engine/HeadphoneSessionManagerTest.kt)、[GATT 测试](../transport/android/src/test/kotlin/moe/chenxy/headphones/transport/android/GattTransportTest.kt)、[MiLink 契约测试](../app/src/test/java/org/hyperpods/connect/hook/milink/MiLinkPhase1ContractTest.kt)和[图片访问测试](../app/src/test/java/org/hyperpods/connect/config/PodImageAccessTest.kt)。 |
+| Phase 2–3 静态、打包与 JVM 测试 | 会话编排已并入 core，第三厂商测试 Provider 经注册贯通核心、IPC 与共享 UI；OPPO 与 Sony 会话拆解并覆盖同链路命令串行、拼接帧/回读/失败路径及 Classic A2DP 与 LE Audio 路由区分；V3 恢复语义、旧广播退役与 8 份源码匹配测试替换为编译/打包/行为契约测试，OPPO 黄金/抓包测试迁至生产 `:protocol:oppo`。见[第三厂商测试](../app/src/test/java/org/hyperpods/connect/ipc/ThirdVendorIntegrationTest.kt)、[OPPO 会话测试](../protocol/oppo/src/test/kotlin/moe/chenxy/headphones/protocol/oppo/OppoSessionTest.kt)、[Sony 会话测试](../protocol/sony/src/test/kotlin/moe/chenxy/headphones/protocol/sony/SonySessionTest.kt)和[打包与边界测试](../app/src/test/java/org/hyperpods/connect/integration/CompiledBoundaryTest.kt)。 |
 
 ## HyperOS 4 真机验收
 
-目标为 Xiaomi 13 Pro（nuwa / 2210132C）、Android 17（API 37）、HyperOS **OS4.0.2.0.XMBCNXM**。
-本仓库已有该 ROM 的静态 APK 样本记录。以下运行结果均待记录。
+目标为 Xiaomi 13 Pro（nuwa / 2210132C）、Android 17（API 37）、HyperOS **OS4.0.2.0.XMBCNXM**（2026-12-26 实测模块版本 `2.0.7 (15)`，基线 `f5e7051`；未实测场景仍诚实标为 **PENDING**）。
 
-| 验收项 | 真机通过条件 | 状态 |
+| 验收项 | 真机通过条件与当前实测结果 | 状态 |
 | --- | --- | --- |
-| Phase 1 · LSPosed 作用域 | 安装完整 APK 后仅重启所选作用域，核对新 PID 与模块版本。检查 Android Bluetooth、Xiaomi Bluetooth、Settings 和 MiLink 目标进程的预期 Hook 组 ACTIVE，缺失签名时对应组安全回退。 | **PENDING** |
-| Phase 1–2 · Air5s / WH-1000XM4 / LinkBuds S | 分别验证表中精确组合的 Ready、状态和断线重连。对已证实可写的功能做最小改动、强制回读、恢复并复查；确认 Classic SPP 和 BLE GATT 的同步与控制顺序。 | **PENDING** |
-| Phase 1 · MiLink / Settings / 岛 / 弹窗 | 对三款耳机检查卡片投影、详情点击、ANC、空间音频合法值和原操作状态码；核对 Settings 图片与换机/解绑还原、图片调用方权限、官方岛与模块通知/弹窗的一致性、去重与降级。 | **PENDING** |
-| Phase 1–2 · 所有权与原生回退 | 在受管设备、另一台受管设备、小米原生耳机及普通蓝牙设备间切换；检查命令只到原 Ready 会话，旧 GATT 失败不影响新代会话，原生卡片、操作和连接展示沿原路径工作。 | **PENDING** |
-| Phase 2 · 跨进程恢复 | 验证前后台切换、UI 重新附着和单独重启各选定作用域后，卡片与应用恢复同一新鲜快照。检查宿主换代、过期命令、断线重连和无结果的写入，对账用回读。 | **PENDING** |
+| Phase 1 · LSPosed 作用域 | 已通过 `installDebug` 完整安装并定向重启 4 个作用域核对新 PID：`com.xiaomi.bluetooth`（`bluetooth-binder` / `official-island`）、`com.android.settings`（`settings-headset`）、`com.milink.service:core`（`milink-core` / `milink-spatial`）、`com.milink.service:ui`（`milink-ui`）共 6 组契约全部 **`ACTIVE`**；`com.android.bluetooth` 缺少小米扩展符号的组按预期安全降级 `DISABLED`。 | **PASS** |
+| Phase 1–2 · Air5s / WH-1000XM4 / LinkBuds S | **OPPO Enco Air5s**（`163.163.102` / `CLASSIC_SPP`）达成 `Ready` / `CONTROLLED`（100/100/50% 电量、固件、ANC/EQ 读取正常）；**Sony LinkBuds S**（`4.3.1` / `CLASSIC_SPP`）在 A2DP 连接后零手动操作即自动建链达成 `Ready` / `READ_ONLY`（85/90/98% 电量、固件与只读能力读取正常，0 次 5s GATT 超时）。**待补**：LinkBuds S LE Audio (`BLE_GATT`)、WH-1000XM4 (`CLASSIC_SPP`) 及各受管耳机在 HyperOS 4 上的可逆写入回读与还原。 | **PARTIAL** |
+| Phase 1 · MiLink / Settings / 岛 / 弹窗 | Air5s 与 LinkBuds S 的 MiLink 详卡、Settings 详情页（UID `1000`）电量与控件渲染均正常且零反射异常；`PodImageProvider` 准确拒绝非法 Shell 调用（`SecurityException`）；Air5s 官方岛桥接已投递至 `com.xiaomi.bluetooth`（未佩戴返回 `Not wearing headset`）。**待补**：Settings（UID `1000`）经 `PodImageProvider` 成功读取缓存图片（LinkBuds S 官方图下载遇设备网络 `SSLHandshakeException`）、空间音频写入实测、超级岛佩戴弹窗及模块连接弹窗矩阵。 | **PARTIAL** |
+| Phase 1–2 · 所有权与原生回退 | 小米原生 **Air4 SE** 蓝牙重启自动回连、Settings/MiLink 原生电量与 `getHeadsetPropertyBlock` 全部走原路径零劫持；Air5s 与 LinkBuds S 会话隔离无 `GENERATION_INVALIDATED` 跨设备串台。**待补**：双受管耳机热切换竞态与普通蓝牙设备负向回归。 | **PARTIAL** |
+| Phase 2 · 跨进程恢复 | Air5s（4ms）与 LinkBuds S（77ms）前后台切换均快速通过 V3 缓存快照恢复，连续 77–84 秒前台静置零 30s 硬件轮询；分别在 Air4 SE、Air5s 与 LinkBuds S 连接期间单独重启 `com.milink.service:core`，新 PID 均立即恢复 `ACTIVE` 并重投影当前快照，期间 `com.android.bluetooth` PID 与蓝牙链路保持不中断。**待补**：蓝牙宿主重启冷恢复与断线超时命令对账实测。 | **PARTIAL** |
 
 ROM 用户可见问题需记录复现路径、前后真机结果及原生设备负向回归，再更新状态。
 
