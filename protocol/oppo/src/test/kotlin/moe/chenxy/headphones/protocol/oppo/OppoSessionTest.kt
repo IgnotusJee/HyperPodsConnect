@@ -1,7 +1,11 @@
 package moe.chenxy.headphones.protocol.oppo
 
 import moe.chenxy.headphones.protocol.oppo.session.OppoDriverProvider
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -21,11 +25,13 @@ import moe.chenxy.headphones.core.device.DeviceId
 import moe.chenxy.headphones.core.device.DeviceIdentity
 import moe.chenxy.headphones.core.device.TransportKind
 import moe.chenxy.headphones.core.driver.DriverSessionContext
+import moe.chenxy.headphones.core.feature.BatteryComponent
 import moe.chenxy.headphones.core.feature.EvidenceLevel
 import moe.chenxy.headphones.core.feature.EqualizerCurve
 import moe.chenxy.headphones.core.feature.EqualizerPreset
 import moe.chenxy.headphones.core.feature.FeatureId
 import moe.chenxy.headphones.core.feature.NoiseControlMode
+import moe.chenxy.headphones.core.feature.SpatialAudioMode
 import moe.chenxy.headphones.core.feature.ValueSource
 import moe.chenxy.headphones.core.operation.FeatureCommand
 import moe.chenxy.headphones.core.operation.FailureReason
@@ -45,6 +51,7 @@ import moe.chenxy.headphones.protocol.oppo.message.OppoFeature
 import moe.chenxy.headphones.protocol.oppo.message.OppoMessage
 import moe.chenxy.headphones.protocol.oppo.message.OppoMessageCodec
 import moe.chenxy.headphones.protocol.oppo.session.OppoSession
+import moe.chenxy.headphones.protocol.oppo.session.matchesOppoResponse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -164,6 +171,51 @@ class OppoSessionTest {
             session.state.value.spatialAudio.confirmed,
         )
         session.disconnect()
+    }
+
+    @Test
+    fun `missing or invalid capability replies permit reads but authorize no writes`() = runBlocking {
+        for (capabilityReply in listOf(null, byteArrayOf(0), byteArrayOf(1))) {
+            val transport = FakeOppoTransport(customEqSupported = true)
+            transport.intercept = { request ->
+                if (request.command == OppoCommand.QUERY_CAPABILITY) {
+                    capabilityReply?.let { transport.reply(request, it) }
+                    true
+                } else false
+            }
+            val session = session(transport)
+            session.connect()
+            try {
+                assertTrue(session.connection.value is SessionState.Ready)
+                assertEquals(76, session.state.value.batteries[BatteryComponent.LEFT]?.level)
+                val profile = requireNotNull(session.profile.value)
+                assertEquals(SpatialAudioMode.OFF, session.state.value.spatialAudio.confirmed)
+                assertFalse(profile.canWrite(FeatureId.SPATIAL_AUDIO))
+                assertTrue(profile.canRead(FeatureId.EQUALIZER))
+                assertFalse(profile.canWrite(FeatureId.EQUALIZER))
+                assertTrue(requireNotNull(profile.capability(FeatureId.EQUALIZER)?.equalizerCurveSpec)
+                    .writableSlotIds.isEmpty())
+                val curve = requireNotNull(session.state.value.equalizerCurve.confirmed)
+                val writes = listOf(
+                    FeatureCommand.SetSpatialAudio(SpatialAudioMode.FIXED),
+                    FeatureCommand.SetEqualizerPreset(EqualizerPreset(curve.slotId)),
+                    FeatureCommand.SetEqualizerCurve(curve),
+                    FeatureCommand.RenameEqualizerPreset(EqualizerPreset(curve.slotId, "New name")),
+                    FeatureCommand.DeleteEqualizerPreset(curve.slotId),
+                    FeatureCommand.SetNoiseControl(NoiseControlMode.TRANSPARENCY),
+                    FeatureCommand.SetLowLatency(true),
+                    FeatureCommand.SetSpatialSoundSwitch(true),
+                    FeatureCommand.SetDualDeviceConnection(true),
+                )
+                val before = transport.requests.size
+                for (command in writes) {
+                    assertEquals(OperationPhase.FAILED, session.execute(command).phase)
+                }
+                assertEquals(before, transport.requests.size)
+            } finally {
+                session.disconnect()
+            }
+        }
     }
 
     @Test
@@ -371,6 +423,260 @@ class OppoSessionTest {
         session.disconnect()
     }
 
+    @Test
+    fun `refresh and raw debug wait until the SET readback releases the lane`() = runBlocking {
+        val transport = FakeOppoTransport(confirmAncWrites = true)
+        val session = session(transport)
+        session.connect()
+        transport.requests.clear()
+        val readback = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        transport.intercept = { request ->
+            if (request.command == OppoCommand.QUERY_ANC) {
+                readback.complete(Unit)
+                release.await()
+            }
+            false
+        }
+
+        val write = async { session.execute(FeatureCommand.SetNoiseControl(NoiseControlMode.NOISE_CANCELLATION)) }
+        withTimeout(2_000) { readback.await() }
+        val refresh = async(start = CoroutineStart.UNDISPATCHED) { session.refresh(setOf(FeatureId.BATTERY)) }
+        val debug = async(start = CoroutineStart.UNDISPATCHED) {
+            session.sendDebugFrame(OppoMessageCodec.encode(OppoCommand.QUERY_FIRMWARE))
+        }
+        assertEquals(listOf(OppoCommand.SET_ANC, OppoCommand.QUERY_ANC), transport.requests.map { it.command })
+        release.complete(Unit)
+        assertEquals(OperationPhase.READ_BACK_CONFIRMED, write.await().phase)
+        refresh.await()
+        debug.await()
+        assertEquals(
+            listOf(OppoCommand.SET_ANC, OppoCommand.QUERY_ANC, OppoCommand.QUERY_BATTERY, OppoCommand.QUERY_FIRMWARE),
+            transport.requests.map { it.command },
+        )
+        session.disconnect()
+    }
+
+    @Test
+    fun `cached equality and unrelated or mismatched frames do not confirm a write`() = runBlocking {
+        for (wrongAck in listOf(false, true)) {
+            val transport = FakeOppoTransport()
+            val session = session(transport)
+            session.connect()
+            val events = mutableListOf<OperationEvent>()
+            val collector = launch(start = CoroutineStart.UNDISPATCHED) { session.operations.collect(events::add) }
+            transport.intercept = { request ->
+                when (request.command) {
+                    OppoCommand.SET_ANC -> {
+                        if (wrongAck) transport.reply(request, byteArrayOf(0), sequence = (request.sequence + 1) and 0xFF)
+                        wrongAck
+                    }
+                    OppoCommand.QUERY_ANC -> {
+                        transport.reply(request, byteArrayOf(0, 2, 3, 1, 0))
+                        transport.reply(request, byteArrayOf(0, 1, 1, 1), sequence = (request.sequence + 1) and 0xFF)
+                        transport.emitNotification(byteArrayOf(3, 1, 1, 1))
+                        true
+                    }
+                    else -> false
+                }
+            }
+            val result = session.execute(FeatureCommand.SetNoiseControl(NoiseControlMode.OFF))
+            assertEquals(OperationPhase.TIMED_OUT, result.phase)
+            assertNull(session.state.value.noiseControl.pending)
+            yield()
+            assertEquals(listOf(OperationPhase.TIMED_OUT), events.map { it.phase }.filter { it.isTerminal })
+            assertEquals(!wrongAck, events.any { it.phase == OperationPhase.DEVICE_ACCEPTED })
+            collector.cancelAndJoin()
+            session.disconnect()
+        }
+    }
+
+    @Test
+    fun `trace overflow does not block a write or disconnect and invalidates queued work`() = runBlocking {
+        for (blockedCollector in listOf(false, true)) {
+            val transport = FakeOppoTransport(confirmAncWrites = true)
+            val session = session(transport)
+            val blocked = if (blockedCollector) launch(start = CoroutineStart.UNDISPATCHED) {
+                session.events.collect { awaitCancellation() }
+            } else null
+            try {
+                withTimeout(3_000) {
+                    session.connect()
+                    repeat(40) { session.refresh(setOf(FeatureId.BATTERY)) }
+                    val result = session.execute(FeatureCommand.SetNoiseControl(NoiseControlMode.NOISE_CANCELLATION))
+                    assertEquals(OperationPhase.READ_BACK_CONFIRMED, result.phase)
+
+                    val entered = CompletableDeferred<Unit>()
+                    transport.intercept = { request ->
+                        if (request.command == OppoCommand.SET_ANC) {
+                            entered.complete(Unit)
+                            awaitCancellation()
+                        }
+                        false
+                    }
+                    val interrupted = async { session.execute(FeatureCommand.SetNoiseControl(NoiseControlMode.OFF)) }
+                    entered.await()
+                    val queued = async(start = CoroutineStart.UNDISPATCHED) {
+                        session.execute(FeatureCommand.Refresh(FeatureId.BATTERY))
+                    }
+                    val requestsAtDisconnect = transport.requests.size
+                    session.disconnect()
+                    assertEquals(OperationPhase.CANCELLED, interrupted.await().phase)
+                    assertEquals(FailureReason.GENERATION_INVALIDATED, queued.await().failure)
+                    assertEquals(requestsAtDisconnect, transport.requests.size)
+                    assertNull(session.state.value.noiseControl.pending)
+                }
+            } finally {
+                blocked?.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun `OPPO caller cancellation emits a single cancellation and releases pending intent`() = runBlocking {
+        val transport = FakeOppoTransport()
+        val session = session(transport)
+        session.connect()
+        val waiting = CompletableDeferred<Unit>()
+        transport.intercept = { request ->
+            if (request.command == OppoCommand.QUERY_ANC) {
+                waiting.complete(Unit)
+                awaitCancellation()
+            }
+            false
+        }
+        val events = mutableListOf<OperationEvent>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) { session.operations.collect(events::add) }
+        val write = launch { session.execute(FeatureCommand.SetNoiseControl(NoiseControlMode.NOISE_CANCELLATION)) }
+        withTimeout(2_000) { waiting.await() }
+        write.cancelAndJoin()
+        yield()
+        assertNull(session.state.value.noiseControl.pending)
+        assertEquals(listOf(OperationPhase.CANCELLED), events.map { it.phase }.filter { it.isTerminal })
+        collector.cancelAndJoin()
+        session.disconnect()
+    }
+
+    @Test
+    fun `queued OPPO custom EQ command validates the slots after preceding readback`() = runBlocking {
+        val transport = FakeOppoTransport(customEqSupported = true)
+        val session = session(transport)
+        session.connect()
+        val slot = requireNotNull(session.state.value.equalizerCurve.confirmed).slotId
+        val readback = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        transport.intercept = { request ->
+            if (request.command == OppoCommand.QUERY_CUSTOM_EQ) {
+                readback.complete(Unit)
+                release.await()
+            }
+            false
+        }
+        val writes = transport.requests.count { it.command == OppoCommand.SET_CUSTOM_EQ }
+        val delete = async { session.execute(FeatureCommand.DeleteEqualizerPreset(slot)) }
+        withTimeout(2_000) { readback.await() }
+        val rename = async(start = CoroutineStart.UNDISPATCHED) {
+            session.execute(FeatureCommand.RenameEqualizerPreset(EqualizerPreset(slot, "New name")))
+        }
+        release.complete(Unit)
+        assertEquals(OperationPhase.READ_BACK_CONFIRMED, delete.await().phase)
+        assertEquals(FailureReason.NOT_SUPPORTED, rename.await().failure)
+        assertEquals(writes + 1, transport.requests.count { it.command == OppoCommand.SET_CUSTOM_EQ })
+        session.disconnect()
+    }
+
+    @Test
+    fun `wrong sequence custom EQ response cannot resurrect a deleted slot`() = runBlocking {
+        val transport = FakeOppoTransport(customEqSupported = true)
+        val session = session(transport)
+        session.connect()
+        try {
+            val deleted = requireNotNull(session.state.value.equalizerCurve.confirmed).slotId
+            val oldPayload = transport.customEqResponse()
+            assertEquals(OperationPhase.READ_BACK_CONFIRMED, session.execute(
+                FeatureCommand.DeleteEqualizerPreset(deleted),
+            ).phase)
+            val readback = transport.requests.last { it.command == OppoCommand.QUERY_CUSTOM_EQ }
+            transport.reply(readback, oldPayload, sequence = (readback.sequence + 1) and 0xFF)
+            // A legitimate notification from the same collector proves the stale reply was processed.
+            transport.emitNotification(byteArrayOf(1, 1, 1, 55))
+            withTimeout(2_000) {
+                session.state.first { it.batteries[BatteryComponent.LEFT]?.level == 55 }
+            }
+            assertNull(session.state.value.equalizerCurve.confirmed)
+            assertFalse(deleted in requireNotNull(session.profile.value?.capability(FeatureId.EQUALIZER)).allowedValues)
+            val before = transport.requests.size
+            val rename = session.execute(FeatureCommand.RenameEqualizerPreset(EqualizerPreset(deleted, "New name")))
+            assertEquals(FailureReason.NOT_SUPPORTED, rename.failure)
+            assertEquals(before, transport.requests.size)
+        } finally {
+            session.disconnect()
+        }
+    }
+
+    @Test
+    fun `disconnect interrupts an OPPO handshake before replies arrive`() = runBlocking {
+        val transport = FakeOppoTransport()
+        val session = session(transport)
+        val entered = CompletableDeferred<Unit>()
+        transport.intercept = {
+            entered.complete(Unit)
+            awaitCancellation()
+        }
+        withTimeout(2_000) {
+            val connecting = async { session.connect() }
+            entered.await()
+            session.disconnect()
+            connecting.await()
+            assertTrue(session.connection.value is SessionState.Idle)
+            assertEquals(TransportState.Closed, transport.state.value)
+        }
+    }
+
+    @Test
+    fun `voice focus readback confirms a guarded write without promoting write support`() = runBlocking {
+        val transport = FakeOppoTransport()
+        val session = session(transport)
+        var voice: Byte = 1
+        transport.intercept = { request ->
+            when (request.command) {
+                OppoCommand.QUERY_ANC -> {
+                    transport.reply(request, byteArrayOf(0, 1, 1, 0, voice))
+                    true
+                }
+                OppoCommand.SET_ANC -> {
+                    voice = request.payload[3]
+                    transport.reply(request, byteArrayOf(0))
+                    true
+                }
+                else -> false
+            }
+        }
+        session.connect()
+        val feature = FeatureId.TRANSPARENCY_VOCAL_ENHANCEMENT
+        assertFalse(session.profile.value?.canWrite(feature) == true)
+        transport.emitNotification(byteArrayOf(3, 1, 1, 0, 1))
+        withTimeout(2_000) { session.profile.first { it?.canWrite(feature) == true } }
+        val result = session.execute(FeatureCommand.SetTransparencyVocalEnhancement(true))
+        assertEquals(OperationPhase.READ_BACK_CONFIRMED, result.phase)
+        assertEquals(true, session.state.value.transparencyVocalEnhancement.confirmed)
+        assertEquals(ValueSource.READ_BACK, session.state.value.transparencyVocalEnhancement.source)
+        session.disconnect()
+    }
+
+    @Test
+    fun `ANC response matcher checks the echoed selector and sequence`() {
+        val request = requireNotNull(OppoMessageCodec.decode(OppoMessageCodec.encode(
+            OppoCommand.QUERY_ANC, 7, byteArrayOf(1, 1),
+        )))
+        fun response(sequence: Int, vararg payload: Byte) = requireNotNull(OppoMessageCodec.decode(
+            OppoMessageCodec.encode(OppoCommand.responseOf(OppoCommand.QUERY_ANC), sequence, payload),
+        ))
+        assertTrue(matchesOppoResponse(request, response(7, 0, 1, 1, 4)))
+        assertFalse(matchesOppoResponse(request, response(7, 0, 2, 3, 4)))
+        assertFalse(matchesOppoResponse(request, response(8, 0, 1, 1, 4)))
+    }
+
     private fun session(
         transport: FakeOppoTransport,
         model: String = "OPPO Enco Air5s",
@@ -423,6 +729,7 @@ private class FakeOppoTransport(
     private var customEqName = "Custom 1"
     private var customEqPresent = customEqInitiallyPresent
     val requests = CopyOnWriteArrayList<OppoMessage>()
+    var intercept: suspend (OppoMessage) -> Boolean = { false }
 
     override suspend fun open() {
         _state.value = TransportState.Open
@@ -431,6 +738,7 @@ private class FakeOppoTransport(
     override suspend fun write(bytes: ByteArray): TransportWriteResult {
         val request = OppoMessageCodec.decode(bytes) ?: return TransportWriteResult.Written
         requests += request
+        if (intercept(request)) return TransportWriteResult.Written
         val responsePayload = when (request.command) {
             OppoCommand.QUERY_CAPABILITY -> ByteArray(9).apply {
                 this[0] = 0
@@ -486,16 +794,12 @@ private class FakeOppoTransport(
             -> byteArrayOf(0)
             else -> null
         }
-        if (responsePayload != null) {
-            _incoming.emit(
-                OppoMessageCodec.encode(
-                    OppoCommand.responseOf(request.command),
-                    sequence = request.sequence,
-                    payload = responsePayload,
-                ),
-            )
-        }
+        if (responsePayload != null) reply(request, responsePayload)
         return TransportWriteResult.Written
+    }
+
+    suspend fun reply(request: OppoMessage, payload: ByteArray, sequence: Int = request.sequence) {
+        _incoming.emit(OppoMessageCodec.encode(OppoCommand.responseOf(request.command), sequence, payload))
     }
 
     override suspend fun close(cause: DisconnectCause) {
@@ -512,7 +816,7 @@ private class FakeOppoTransport(
         )
     }
 
-    private fun customEqResponse(): ByteArray {
+    fun customEqResponse(): ByteArray {
         if (!customEqPresent) return byteArrayOf(0, 0)
         val name = customEqName.toByteArray(Charsets.UTF_8)
         return ByteArray(2 + 5 + name.size + 1 + customEqFrequencies.size * 3).also { payload ->

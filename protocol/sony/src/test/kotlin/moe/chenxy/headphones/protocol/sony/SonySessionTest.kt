@@ -2,7 +2,13 @@ package moe.chenxy.headphones.protocol.sony
 
 import moe.chenxy.headphones.protocol.sony.session.SonyDriverProvider
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -26,6 +32,7 @@ import moe.chenxy.headphones.core.feature.EqualizerCurve
 import moe.chenxy.headphones.core.feature.EvidenceLevel
 import moe.chenxy.headphones.core.feature.FeatureId
 import moe.chenxy.headphones.core.feature.NoiseControlMode
+import moe.chenxy.headphones.core.feature.ValueSource
 import moe.chenxy.headphones.core.feature.WearComponent
 import moe.chenxy.headphones.core.feature.WearState
 import moe.chenxy.headphones.core.operation.FailureReason
@@ -37,6 +44,7 @@ import moe.chenxy.headphones.core.session.DisconnectCause
 import moe.chenxy.headphones.core.session.SessionState
 import moe.chenxy.headphones.core.transport.ByteTransport
 import moe.chenxy.headphones.core.transport.TransportFactory
+import moe.chenxy.headphones.core.transport.TransportFailure
 import moe.chenxy.headphones.core.transport.TransportSpec
 import moe.chenxy.headphones.core.transport.TransportState
 import moe.chenxy.headphones.core.transport.TransportWriteResult
@@ -45,13 +53,21 @@ import moe.chenxy.headphones.protocol.sony.frame.TandemDecodeResult
 import moe.chenxy.headphones.protocol.sony.frame.TandemFrame
 import moe.chenxy.headphones.protocol.sony.frame.TandemStreamDecoder
 import moe.chenxy.headphones.protocol.sony.feature.equalizer.SonyEqualizerFeature
+import moe.chenxy.headphones.protocol.sony.feature.equalizer.SonyEqualizerState
+import moe.chenxy.headphones.protocol.sony.feature.equalizer.SonyV1EqualizerCapability
 import moe.chenxy.headphones.protocol.sony.feature.SonyProtocolGeneration
 import moe.chenxy.headphones.protocol.sony.message.SonyCommand
+import moe.chenxy.headphones.protocol.sony.message.SonyCommandTable
 import moe.chenxy.headphones.protocol.sony.message.SonyDataType
+import moe.chenxy.headphones.protocol.sony.message.SonyMdrMessage
 import moe.chenxy.headphones.protocol.sony.profile.SonyProfile
 import moe.chenxy.headphones.protocol.sony.session.SonySession
+import moe.chenxy.headphones.protocol.sony.session.SonyControls
+import moe.chenxy.headphones.protocol.sony.session.encodeTandemAck
+import moe.chenxy.headphones.protocol.sony.session.encodeTandemRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -382,6 +398,41 @@ class SonySessionTest {
             assertEquals(10, session.state.value.ambientSoundLevel.confirmed)
             session.disconnect()
         }
+
+    @Test
+    fun `Sony V2 ambient writes obey the negotiated range and modes`() = runBlocking {
+        val transport = writableSony()
+        transport.v2NoiseCapability = byteArrayOf(
+            SonyCommand.NCASM_RET_CAPABILITY.toByte(), 0x17, 1, 0, 3, 10, 1,
+        )
+        val session = writableSession(transport)
+        session.connect()
+        try {
+            assertTrue(session.execute(FeatureCommand.SetNoiseControl(NoiseControlMode.TRANSPARENCY)).succeeded)
+            val profile = requireNotNull(session.profile.value)
+            val ambient = requireNotNull(profile.capability(FeatureId.AMBIENT_SOUND_LEVEL))
+            assertTrue(ambient.isWritable)
+            assertEquals((3..10).map(Int::toString).toSet(), ambient.allowedValues)
+            assertNull(profile.capability(FeatureId.TRANSPARENCY_VOCAL_ENHANCEMENT))
+
+            val before = transport.commandWrites.size
+            for (level in listOf(2, 11)) {
+                val rejected = session.execute(FeatureCommand.SetAmbientSoundLevel(level))
+                assertEquals(FailureReason.VALUE_OUT_OF_RANGE, rejected.failure)
+            }
+            assertEquals(FailureReason.NOT_SUPPORTED, session.execute(
+                FeatureCommand.SetTransparencyVocalEnhancement(true),
+            ).failure)
+            assertEquals(before, transport.commandWrites.size)
+            assertTrue(session.execute(FeatureCommand.SetAmbientSoundLevel(5)).succeeded)
+            assertEquals(5, session.state.value.ambientSoundLevel.confirmed)
+            assertEquals(listOf(SonyCommand.NCASM_SET_PARAM), transport.commandWrites.drop(before).map {
+                it.commandId()
+            })
+        } finally {
+            session.disconnect()
+        }
+    }
 
     @Test
     fun `all captured LinkBuds S EQ presets notify read back and restore`() = runBlocking {
@@ -987,6 +1038,557 @@ class SonySessionTest {
         session.disconnect()
     }
 
+    @Test
+    fun `Sony SET owns the primary SPP or GATT lane until EQ readback completes`() = runBlocking {
+        for (kind in listOf(TransportKind.CLASSIC_SPP, TransportKind.BLE_GATT)) {
+            val transport = writableSony(kind)
+            val session = writableSession(transport)
+            session.connect()
+            transport.commandWrites.clear()
+            val get = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            transport.intercept = { frame ->
+                if (frame.payload.commandId() == SonyCommand.EQEBB_GET_PARAM) {
+                    get.complete(Unit)
+                    release.await()
+                }
+                false
+            }
+
+            val write = async { session.execute(FeatureCommand.SetEqualizerPreset(EqualizerPreset(SonyEqualizerFeature.SPEECH_ID))) }
+            withTimeout(2_000) { get.await() }
+            val refresh = async(start = CoroutineStart.UNDISPATCHED) { session.refresh(setOf(FeatureId.BATTERY)) }
+            assertEquals(
+                listOf(SonyCommand.EQEBB_SET_PARAM, SonyCommand.EQEBB_GET_PARAM),
+                transport.commandWrites.map { it.commandId() },
+            )
+            release.complete(Unit)
+            assertEquals(OperationPhase.READ_BACK_CONFIRMED, write.await().phase)
+            refresh.await()
+            assertEquals(
+                listOf(SonyCommand.EQEBB_SET_PARAM, SonyCommand.EQEBB_GET_PARAM, SonyCommand.POWER_GET_STATUS),
+                transport.commandWrites.map { it.commandId() },
+            )
+            session.disconnect()
+        }
+    }
+
+    @Test
+    fun `Sony EQ preset and curve never terminate successfully before a matching GET`() = runBlocking {
+        for (curve in listOf(false, true)) {
+            val transport = writableSony()
+            val session = writableSession(transport)
+            session.connect()
+            val command = if (curve) {
+                assertTrue(session.execute(
+                    FeatureCommand.SetEqualizerPreset(EqualizerPreset(SonyEqualizerFeature.CUSTOM_1_ID)),
+                ).succeeded)
+                val original = requireNotNull(session.state.value.equalizerCurve.confirmed)
+                FeatureCommand.SetEqualizerCurve(original.copy(
+                    gains = original.gains.toMutableList().apply { this[1] -= 1 },
+                ))
+            } else FeatureCommand.SetEqualizerPreset(EqualizerPreset(SonyEqualizerFeature.SPEECH_ID))
+            val events = mutableListOf<OperationEvent>()
+            val collector = launch(start = CoroutineStart.UNDISPATCHED) { session.operations.collect(events::add) }
+            val get = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            transport.intercept = { frame ->
+                if (frame.payload.commandId() == SonyCommand.EQEBB_GET_PARAM) {
+                    get.complete(Unit)
+                    release.await()
+                    transport.sendAck(frame)
+                    val report = transport.equalizerReport(SonyCommand.EQEBB_RET_PARAM)
+                    transport.sendFrame(TandemFrame(SonyDataType.DATA_MDR_NO2.code, frame.sequence, report))
+                    transport.sendFrame(TandemFrame(frame.dataType, frame.sequence, report.copyOf().apply { this[1] = 0x7F }))
+                    transport.sendFrame(TandemFrame(frame.dataType, frame.sequence, transport.equalizerReport(SonyCommand.EQEBB_NTFY_PARAM)))
+                    true
+                } else false
+            }
+            val write = async { session.execute(command) }
+            withTimeout(2_000) { get.await() }
+            yield()
+            if (command is FeatureCommand.SetEqualizerCurve) assertEquals(command.curve, session.state.value.equalizerCurve.confirmed)
+            if (command is FeatureCommand.SetEqualizerPreset) assertEquals(command.preset, session.state.value.equalizer.confirmed)
+            assertTrue(events.none { it.phase.isTerminal })
+            release.complete(Unit)
+            assertEquals(OperationPhase.TIMED_OUT, write.await().phase)
+            yield()
+            assertEquals(listOf(OperationPhase.TIMED_OUT), events.map { it.phase }.filter { it.isTerminal })
+            assertNull(session.state.value.equalizer.pending)
+            assertNull(session.state.value.equalizerCurve.pending)
+            collector.cancelAndJoin()
+            session.disconnect()
+        }
+    }
+
+    @Test
+    fun `Sony EQ preset and curve cannot use a response received before their GET`() = runBlocking {
+        for (curve in listOf(false, true)) {
+            val transport = writableSony(notifyOnSet = false)
+            val session = writableSession(transport)
+            session.connect()
+            val custom = EqualizerPreset(SonyEqualizerFeature.CUSTOM_1_ID, "Local label")
+            assertEquals(OperationPhase.READ_BACK_CONFIRMED, session.execute(
+                FeatureCommand.SetEqualizerPreset(custom),
+            ).phase)
+            val command = if (curve) {
+                val original = requireNotNull(session.state.value.equalizerCurve.confirmed)
+                FeatureCommand.SetEqualizerCurve(original.copy(
+                    gains = original.gains.toMutableList().apply { this[1] -= 1 },
+                ))
+            } else FeatureCommand.SetEqualizerPreset(EqualizerPreset(SonyEqualizerFeature.SPEECH_ID))
+            val ackEntered = CompletableDeferred<Unit>()
+            val releaseAck = CompletableDeferred<Unit>()
+            val getAcknowledged = CompletableDeferred<Unit>()
+            transport.interceptAck = {
+                ackEntered.complete(Unit)
+                releaseAck.await()
+            }
+            transport.intercept = { frame ->
+                when (frame.payload.commandId()) {
+                    SonyCommand.EQEBB_SET_PARAM -> {
+                        val stale = if (curve) frame.payload.copyOf()
+                        else transport.equalizerReport(SonyCommand.EQEBB_RET_PARAM)
+                        stale[0] = SonyCommand.EQEBB_RET_PARAM.toByte()
+                        stale[2] = frame.payload[2]
+                        transport.sendAck(frame)
+                        transport.sendFrame(TandemFrame(frame.dataType, frame.sequence, stale))
+                        // Keep SET in progress until RX has entered the blocked ACK write.
+                        ackEntered.await()
+                        true
+                    }
+                    SonyCommand.EQEBB_GET_PARAM -> {
+                        transport.sendAck(frame)
+                        getAcknowledged.complete(Unit)
+                        true
+                    }
+                    else -> false
+                }
+            }
+            val events = mutableListOf<OperationEvent>()
+            val collector = launch(start = CoroutineStart.UNDISPATCHED) { session.operations.collect(events::add) }
+            try {
+                withTimeout(3_000) {
+                    val write = async { session.execute(command) }
+                    getAcknowledged.await()
+                    releaseAck.complete(Unit)
+                    val result = write.await()
+                    assertEquals(OperationPhase.TIMED_OUT, result.phase)
+                    yield()
+                    assertEquals(
+                        listOf(OperationPhase.TIMED_OUT),
+                        events.filter { it.requestId == result.requestId && it.phase.isTerminal }.map { it.phase },
+                    )
+                    assertEquals(1, events.count { it.phase == OperationPhase.TRANSPORT_ACKNOWLEDGED })
+                }
+            } finally {
+                releaseAck.complete(Unit)
+                collector.cancelAndJoin()
+                session.disconnect()
+            }
+        }
+    }
+
+    @Test
+    fun `Sony EQ preset rejects a stale response concatenated with a pre-GET notification`() =
+        assertConcatenatedEqualizerResponseTimesOut(curve = false)
+
+    @Test
+    fun `Sony EQ curve rejects a stale response concatenated with a pre-GET notification`() =
+        assertConcatenatedEqualizerResponseTimesOut(curve = true)
+
+    private fun assertConcatenatedEqualizerResponseTimesOut(curve: Boolean) = runBlocking {
+        val transport = writableSony()
+        val session = writableSession(transport)
+        val notificationAckEntered = CompletableDeferred<Unit>()
+        val releaseNotificationAck = CompletableDeferred<Unit>()
+        val staleResponseAckEntered = CompletableDeferred<Unit>()
+        val getAckQueued = CompletableDeferred<Unit>()
+        val events = mutableListOf<OperationEvent>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) { session.operations.collect(events::add) }
+        try {
+            withTimeout(3_000) {
+                session.connect()
+                val custom = EqualizerPreset(SonyEqualizerFeature.CUSTOM_1_ID)
+                assertEquals(OperationPhase.READ_BACK_CONFIRMED, session.execute(
+                    FeatureCommand.SetEqualizerPreset(custom),
+                ).phase)
+                val original = requireNotNull(session.state.value.equalizerCurve.confirmed)
+                val notifiedCurve = original.copy(gains = original.gains.toMutableList().apply { this[0] -= 1 })
+                val command = if (curve) {
+                    FeatureCommand.SetEqualizerCurve(original.copy(
+                        gains = original.gains.toMutableList().apply { this[1] -= 1 },
+                    ))
+                } else FeatureCommand.SetEqualizerPreset(EqualizerPreset(SonyEqualizerFeature.SPEECH_ID))
+
+                transport.interceptAck = {
+                    if (notificationAckEntered.complete(Unit)) releaseNotificationAck.await()
+                    else staleResponseAckEntered.complete(Unit)
+                }
+                transport.intercept = { frame ->
+                    when (frame.payload.commandId()) {
+                        SonyCommand.EQEBB_SET_PARAM -> {
+                            val notification = transport.equalizerReport(SonyCommand.EQEBB_NTFY_PARAM).apply {
+                                this[4] = (this[4] - 1).toByte()
+                            }
+                            val stale = if (curve) frame.payload.copyOf()
+                            else transport.equalizerReport(SonyCommand.EQEBB_RET_PARAM)
+                            stale[0] = SonyCommand.EQEBB_RET_PARAM.toByte()
+                            stale[2] = frame.payload[2]
+                            transport.sendAck(frame)
+                            transport.sendChunk(
+                                TandemCodec.encode(TandemFrame(frame.dataType, frame.sequence, notification)) +
+                                    TandemCodec.encode(TandemFrame(frame.dataType, frame.sequence, stale)),
+                            )
+                            notificationAckEntered.await()
+                            true
+                        }
+                        SonyCommand.EQEBB_GET_PARAM -> {
+                            transport.sendAck(frame)
+                            getAckQueued.complete(Unit)
+                            staleResponseAckEntered.await()
+                            true
+                        }
+                        else -> false
+                    }
+                }
+                val write = async { session.execute(command) }
+                getAckQueued.await()
+                releaseNotificationAck.complete(Unit)
+                val result = write.await()
+                assertEquals(OperationPhase.TIMED_OUT, result.phase)
+                yield()
+                assertEquals(
+                    listOf(OperationPhase.TIMED_OUT),
+                    events.filter { it.requestId == result.requestId && it.phase.isTerminal }.map { it.phase },
+                )
+                val state = session.state.value
+                assertEquals(custom, state.equalizer.confirmed)
+                assertEquals(notifiedCurve, state.equalizerCurve.confirmed)
+                assertEquals(ValueSource.NOTIFICATION, state.equalizer.source)
+                assertEquals(ValueSource.NOTIFICATION, state.equalizerCurve.source)
+                assertNull(state.equalizer.pending)
+                assertNull(state.equalizerCurve.pending)
+
+                transport.interceptAck = {}
+                transport.intercept = { false }
+                val retry = session.execute(command)
+                assertEquals(OperationPhase.READ_BACK_CONFIRMED, retry.phase)
+                when (command) {
+                    is FeatureCommand.SetEqualizerPreset -> assertEquals(command.preset, session.state.value.equalizer.confirmed)
+                    is FeatureCommand.SetEqualizerCurve -> assertEquals(command.curve, session.state.value.equalizerCurve.confirmed)
+                    else -> error("Expected an EQ write")
+                }
+                assertEquals(ValueSource.READ_BACK, session.state.value.equalizer.source)
+                assertEquals(ValueSource.READ_BACK, session.state.value.equalizerCurve.source)
+            }
+        } finally {
+            releaseNotificationAck.complete(Unit)
+            collector.cancelAndJoin()
+            session.disconnect()
+        }
+    }
+
+    @Test
+    fun `wrong Sony ACK cannot use a matching notification or cached value to succeed`() = runBlocking {
+        val transport = writableSony()
+        val session = writableSession(transport)
+        session.connect()
+        val preset = requireNotNull(session.state.value.equalizer.confirmed)
+        transport.commandWrites.clear()
+        transport.intercept = { frame ->
+            if (frame.payload.commandId() == SonyCommand.EQEBB_SET_PARAM) {
+                transport.sendAck(frame, sequence = frame.sequence)
+                transport.sendFrame(TandemFrame(frame.dataType, frame.sequence, transport.equalizerReport(SonyCommand.EQEBB_NTFY_PARAM)))
+                true
+            } else false
+        }
+        val events = mutableListOf<OperationEvent>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) { session.operations.collect(events::add) }
+        val result = session.execute(FeatureCommand.SetEqualizerPreset(preset))
+        assertEquals(OperationPhase.TIMED_OUT, result.phase)
+        yield()
+        assertEquals(listOf(OperationPhase.TIMED_OUT), events.map { it.phase }.filter { it.isTerminal })
+        assertFalse(events.any { it.phase == OperationPhase.TRANSPORT_ACKNOWLEDGED })
+        assertEquals(listOf(SonyCommand.EQEBB_SET_PARAM), transport.commandWrites.map { it.commandId() })
+        assertNull(session.state.value.equalizer.pending)
+        collector.cancelAndJoin()
+        session.disconnect()
+    }
+
+    @Test
+    fun `Sony trace overflow cannot block RX ACK writes or disconnect`() = runBlocking {
+        for (blockedCollector in listOf(false, true)) {
+            val transport = writableSony()
+            val session = writableSession(transport)
+            val blocked = if (blockedCollector) launch(start = CoroutineStart.UNDISPATCHED) {
+                session.events.collect { awaitCancellation() }
+            } else null
+            try {
+                withTimeout(3_000) {
+                    session.connect()
+                    val ackCount = transport.ackWrites
+                    repeat(40) { session.refresh(setOf(FeatureId.BATTERY)) }
+                    val result = session.execute(FeatureCommand.SetEqualizerPreset(EqualizerPreset(SonyEqualizerFeature.SPEECH_ID)))
+                    assertEquals(OperationPhase.READ_BACK_CONFIRMED, result.phase)
+                    assertTrue(transport.ackWrites >= ackCount + 42)
+
+                    val entered = CompletableDeferred<Unit>()
+                    transport.intercept = { frame ->
+                        if (frame.payload.commandId() == SonyCommand.EQEBB_SET_PARAM) {
+                            entered.complete(Unit)
+                            awaitCancellation()
+                        }
+                        false
+                    }
+                    val interrupted = async {
+                        session.execute(FeatureCommand.SetEqualizerPreset(EqualizerPreset(SonyEqualizerFeature.BASS_BOOST_ID)))
+                    }
+                    entered.await()
+                    val queued = async(start = CoroutineStart.UNDISPATCHED) {
+                        session.execute(FeatureCommand.Refresh(FeatureId.BATTERY))
+                    }
+                    val requestsAtDisconnect = transport.commandWrites.size
+                    session.disconnect()
+                    assertEquals(OperationPhase.CANCELLED, interrupted.await().phase)
+                    assertEquals(FailureReason.GENERATION_INVALIDATED, queued.await().failure)
+                    assertEquals(requestsAtDisconnect, transport.commandWrites.size)
+                    assertNull(session.state.value.equalizer.pending)
+                }
+            } finally {
+                blocked?.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun `Sony caller cancellation during mandatory EQ GET rolls back without a success event`() = runBlocking {
+        val transport = writableSony(notifyOnSet = false)
+        val session = writableSession(transport)
+        session.connect()
+        val waiting = CompletableDeferred<Unit>()
+        transport.intercept = { frame ->
+            if (frame.payload.commandId() == SonyCommand.EQEBB_GET_PARAM) {
+                waiting.complete(Unit)
+                awaitCancellation()
+            }
+            false
+        }
+        val events = mutableListOf<OperationEvent>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) { session.operations.collect(events::add) }
+        val write = launch {
+            session.execute(FeatureCommand.SetEqualizerPreset(EqualizerPreset(SonyEqualizerFeature.SPEECH_ID)))
+        }
+        withTimeout(2_000) { waiting.await() }
+        assertEquals(SonyEqualizerFeature.SPEECH_ID, session.state.value.equalizer.pending?.id)
+        write.cancelAndJoin()
+        yield()
+        assertNull(session.state.value.equalizer.pending)
+        assertEquals(listOf(OperationPhase.CANCELLED), events.map { it.phase }.filter { it.isTerminal })
+        collector.cancelAndJoin()
+        session.disconnect()
+    }
+
+    @Test
+    fun `Auto Play discovery and stalled status leave Tandem free and both reports survive`() = runBlocking {
+        val tandem = writableSony(autoPlay = true)
+        val auxiliary = FakeSonyAutoPlayTransport(initialWearingBits = 0x02)
+        val discovering = CompletableDeferred<Unit>()
+        val discovered = CompletableDeferred<Unit>()
+        val session = writableSession(tandem) {
+            discovering.complete(Unit)
+            discovered.await()
+            auxiliary
+        }
+        withTimeout(3_000) {
+            val connecting = async { session.connect() }
+            discovering.await()
+            assertTrue(session.connection.value is SessionState.Ready)
+            assertEquals(OperationPhase.READ_BACK_CONFIRMED, session.execute(
+                FeatureCommand.SetEqualizerPreset(EqualizerPreset(SonyEqualizerFeature.SPEECH_ID)),
+            ).phase)
+            assertFalse(connecting.isCompleted)
+            discovered.complete(Unit)
+            connecting.await()
+
+            val statusRequest = CompletableDeferred<Unit>()
+            auxiliary.beforeStatus = {
+                statusRequest.complete(Unit)
+                false
+            }
+            val wear = async { session.refresh(setOf(FeatureId.WEAR_DETECTION)) }
+            statusRequest.await()
+
+            tandem.batteryLevel = 42
+            session.refresh(setOf(FeatureId.BATTERY))
+            assertEquals(42, session.state.value.batteries[BatteryComponent.SINGLE]?.level)
+            assertFalse(wear.isCompleted)
+
+            // Release reports on both collectors from the same barrier.
+            val parallel = CompletableDeferred<Unit>()
+            tandem.batteryLevel = 43
+            val battery = async { parallel.await(); session.refresh(setOf(FeatureId.BATTERY)) }
+            val wearing = async { parallel.await(); auxiliary.emitStatus(0x01) }
+            parallel.complete(Unit)
+            battery.await()
+            wearing.await()
+            val reduced = session.state.first {
+                it.batteries[BatteryComponent.SINGLE]?.level == 43 &&
+                    it.wearing[WearComponent.RIGHT] == WearState.WEARING
+            }
+            assertEquals(WearState.REMOVED, reduced.wearing[WearComponent.LEFT])
+            wear.await()
+
+            val waitingForWear = CompletableDeferred<Unit>()
+            auxiliary.beforeStatus = { waitingForWear.complete(Unit); false }
+            val abandoned = async { session.execute(FeatureCommand.Refresh(FeatureId.WEAR_DETECTION)) }
+            waitingForWear.await()
+            session.disconnect()
+            assertEquals(OperationPhase.CANCELLED, abandoned.await().phase)
+        }
+    }
+
+    @Test
+    fun `primary failure retires the old Auto Play lane across reconnect`() = runBlocking {
+        val firstPrimary = writableSony(autoPlay = true)
+        val secondPrimary = writableSony(autoPlay = true)
+        val oldAuxiliary = FakeSonyAutoPlayTransport(initialWearingBits = 0x02)
+        val secondDiscovery = CompletableDeferred<Unit>()
+        var primaryConnections = 0
+        val session = SonySession(
+            DriverSessionContext(
+                candidate(emptySet(), setOf(TransportKind.BLE_GATT)).copy(displayName = "LinkBuds S"),
+                object : TransportFactory {
+                    override suspend fun create(device: DeviceIdentity, spec: TransportSpec): ByteTransport =
+                        if (spec == SonyProfile.autoPlayGattSpec()) {
+                            if (primaryConnections == 1) oldAuxiliary else {
+                                secondDiscovery.complete(Unit)
+                                awaitCancellation()
+                            }
+                        } else if (++primaryConnections == 1) firstPrimary else secondPrimary
+                },
+            ),
+            responseTimeoutMillis = 150,
+            transportSettleDelayMillis = 0,
+        )
+        session.connect()
+        try {
+            val generation = session.connection.value.generationId
+            assertEquals(WearState.WEARING, session.state.value.wearing[WearComponent.LEFT])
+            assertEquals(1, oldAuxiliary.subscribers.value)
+            withTimeout(3_000) {
+                firstPrimary.fail()
+                session.connection.first { it is SessionState.Failed }
+                val reconnect = async { session.connect() }
+                try {
+                    secondDiscovery.await()
+                    val ready = session.connection.value
+                    assertTrue(ready is SessionState.Ready)
+                    assertTrue(ready.generationId > generation)
+                    val before = session.state.value
+                    oldAuxiliary.emitStatus(0x01)
+                    oldAuxiliary.state.first { it == TransportState.Closed }
+                    oldAuxiliary.subscribers.first { it == 0 }
+                    assertEquals(before, session.state.value)
+                    assertEquals(1, oldAuxiliary.closeCount.get())
+                } finally {
+                    session.disconnect()
+                    reconnect.await()
+                }
+            }
+            assertEquals(1, oldAuxiliary.closeCount.get())
+        } finally {
+            session.disconnect()
+        }
+    }
+
+    @Test
+    fun `disconnect interrupts Sony primary handshake and Auto Play discovery`() = runBlocking {
+        for (duringDiscovery in listOf(false, true)) {
+            val tandem = writableSony(autoPlay = duringDiscovery)
+            val entered = CompletableDeferred<Unit>()
+            val session = writableSession(tandem) {
+                entered.complete(Unit)
+                awaitCancellation()
+            }
+            if (!duringDiscovery) tandem.intercept = {
+                entered.complete(Unit)
+                awaitCancellation()
+            }
+            withTimeout(2_000) {
+                val connecting = async { session.connect() }
+                entered.await()
+                session.disconnect()
+                connecting.await()
+                assertTrue(session.connection.value is SessionState.Idle)
+                assertEquals(TransportState.Closed, tandem.state.value)
+            }
+        }
+    }
+
+    @Test
+    fun `Sony v1 curve confirmation requires the readback to identify the edited slot`() {
+        val preset = EqualizerPreset(SonyEqualizerFeature.CUSTOM_1_ID)
+        val controls = SonyControls(
+            generation = SonyProtocolGeneration.V1,
+            v1EqualizerCapability = SonyV1EqualizerCapability(6, 21, setOf(preset.id)),
+        )
+        val command = FeatureCommand.SetEqualizerCurve(EqualizerCurve(preset.id, listOf(1, 0, 0, 0, 0, 0)))
+        val write = requireNotNull(controls.prepareWrite(command, null, SonyEqualizerState(preset, List(6) { 10 })))
+        fun readback(slot: Int) = requireNotNull(SonyMdrMessage.from(TandemFrame(
+            SonyDataType.DATA_MDR.code, 0,
+            byteArrayOf(SonyCommand.EQEBB_RET_PARAM.toByte(), 1, slot.toByte(), 6, 11, 10, 10, 10, 10, 10),
+        )))
+        assertFalse(write.confirms(readback(0xFF)))
+        assertTrue(write.confirms(readback(0xA1)))
+    }
+
+    @Test
+    fun `Sony Tandem helpers preserve the command table and invert the ACK sequence`() {
+        fun decode(bytes: ByteArray) = TandemStreamDecoder().feed(bytes)
+            .filterIsInstance<TandemDecodeResult.Frame>().single().value
+        val command = byteArrayOf(SonyCommand.SYSTEM_GET_STATUS.toByte(), 0)
+        val request = decode(encodeTandemRequest(SonyCommandTable.TABLE2, 1, command))
+        assertEquals(SonyDataType.DATA_MDR_NO2.code, request.dataType)
+        assertEquals(command.toList(), request.payload.toList())
+        val ack = decode(encodeTandemAck(request.sequence))
+        assertEquals(SonyDataType.ACK.code, ack.dataType)
+        assertEquals(0, ack.sequence)
+        assertTrue(ack.payload.isEmpty())
+    }
+
+    private fun writableSony(
+        kind: TransportKind = TransportKind.BLE_GATT,
+        notifyOnSet: Boolean = true,
+        autoPlay: Boolean = false,
+    ) = FakeSonyTransport(
+        kind = kind,
+        model = "LinkBuds S",
+        firmware = "4.2.1",
+        supportFunctions = if (autoPlay) intArrayOf(0x17FF, 0x20FF, 0xA20C) else intArrayOf(0x17FF, 0x20FF),
+        notifyOnSet = notifyOnSet,
+    )
+
+    private fun writableSession(
+        tandem: FakeSonyTransport,
+        autoPlay: (suspend () -> ByteTransport)? = null,
+    ): SonySession {
+        val candidate = when (tandem.kind) {
+            TransportKind.BLE_GATT -> candidate(emptySet(), setOf(TransportKind.BLE_GATT))
+            else -> candidate()
+        }.copy(displayName = "LinkBuds S")
+        return SonySession(
+            DriverSessionContext(candidate, object : TransportFactory {
+                override suspend fun create(device: DeviceIdentity, spec: TransportSpec): ByteTransport =
+                    if (spec is TransportSpec.Gatt && spec.serviceUuid == SonyProfile.SONY_AUTO_PLAY_SERVICE_UUID) {
+                        requireNotNull(autoPlay).invoke()
+                    } else tandem
+            }),
+            responseTimeoutMillis = 150,
+            transportSettleDelayMillis = 0,
+        )
+    }
+
     private fun session(transport: FakeSonyTransport): SonySession {
         val factory = object : TransportFactory {
             override suspend fun create(
@@ -1057,6 +1659,9 @@ private class FakeSonyAutoPlayTransport(
     override val incoming: Flow<ByteArray> = _incoming.asSharedFlow()
     override val maxWriteSize: StateFlow<Int> = MutableStateFlow(20).asStateFlow()
     val writes = CopyOnWriteArrayList<ByteArray>()
+    val closeCount = AtomicInteger()
+    val subscribers = _incoming.subscriptionCount
+    var beforeStatus: () -> Boolean = { true }
 
     override suspend fun open() {
         _state.value = TransportState.Open
@@ -1066,12 +1671,13 @@ private class FakeSonyAutoPlayTransport(
         writes += bytes.copyOf()
         when (bytes.firstOrNull()?.toInt()?.and(0xFF)) {
             0x14 -> _incoming.emit(bytes.copyOf())
-            0x06 -> emitStatus(initialWearingBits)
+            0x06 -> if (beforeStatus()) emitStatus(initialWearingBits)
         }
         return TransportWriteResult.Written
     }
 
     override suspend fun close(cause: DisconnectCause) {
+        closeCount.incrementAndGet()
         _state.value = TransportState.Closed
     }
 
@@ -1102,6 +1708,15 @@ private class FakeSonyTransport(
     override val maxWriteSize: StateFlow<Int> = MutableStateFlow(512).asStateFlow()
     val commandWrites = CopyOnWriteArrayList<ByteArray>()
     var ackWrites = 0
+    var intercept: suspend (TandemFrame) -> Boolean = { false }
+    var interceptAck: suspend () -> Unit = {}
+    var batteryLevel: Byte = 76
+    var v2NoiseCapability = byteArrayOf(
+        SonyCommand.NCASM_RET_CAPABILITY.toByte(),
+        0x17, 0x02,
+        0x00, 0x01, 0x14, 0x01,
+        0x01, 0x01, 0x14, 0x01,
+    )
     private var noiseControl = byteArrayOf(0x17, 0x01, 0x00, 0x00, 0x00, 0x0A)
     private var v1NoiseControl = byteArrayOf(0x02, 0x01, 0x02, 0x02, 0x01, 0x00, 0x00)
     private var equalizer: ByteArray? = if (equalizerSupported) {
@@ -1124,22 +1739,32 @@ private class FakeSonyTransport(
             ?: return TransportWriteResult.Written
         if (frame.dataType == SonyDataType.ACK.code) {
             ackWrites++
+            interceptAck()
             return TransportWriteResult.Written
         }
         commandWrites += frame.payload.copyOf()
-        _incoming.emit(
-            TandemCodec.encode(
-                TandemFrame(SonyDataType.ACK.code, 1 - (frame.sequence and 1), byteArrayOf()),
-            ),
-        )
+        if (intercept(frame)) return TransportWriteResult.Written
+        sendAck(frame)
         response(frame.payload)?.let { payload ->
-            _incoming.emit(
-                TandemCodec.encode(
-                    TandemFrame(frame.dataType, frame.sequence and 1, payload),
-                ),
-            )
+            sendFrame(TandemFrame(frame.dataType, frame.sequence, payload))
         }
         return TransportWriteResult.Written
+    }
+
+    suspend fun sendAck(frame: TandemFrame, sequence: Int = 1 - (frame.sequence and 1)) {
+        sendFrame(TandemFrame(SonyDataType.ACK.code, sequence, byteArrayOf()))
+    }
+
+    suspend fun sendFrame(frame: TandemFrame) {
+        sendChunk(TandemCodec.encode(frame))
+    }
+
+    suspend fun sendChunk(bytes: ByteArray) = _incoming.emit(bytes)
+
+    fun equalizerReport(command: Int): ByteArray = byteArrayOf(command.toByte()) + requireNotNull(equalizer)
+
+    fun fail() {
+        _state.value = TransportState.Failed(TransportFailure(DisconnectCause.TRANSPORT_ERROR, "test failure"))
     }
 
     override suspend fun close(cause: DisconnectCause) {
@@ -1191,9 +1816,9 @@ private class FakeSonyTransport(
                     }.toByteArray()
             }
         SonyCommand.POWER_GET_STATUS ->
-            byteArrayOf(0x23, request[1], 76, 0)
+            byteArrayOf(0x23, request[1], batteryLevel, 0)
         SonyCommand.COMMON_GET_BATTERY_LEVEL ->
-            byteArrayOf(SonyCommand.COMMON_RET_BATTERY_LEVEL.toByte(), request[1], 76, 0)
+            byteArrayOf(SonyCommand.COMMON_RET_BATTERY_LEVEL.toByte(), request[1], batteryLevel, 0)
         SonyCommand.SYSTEM_GET_STATUS -> wearingStatus?.let { status ->
             byteArrayOf(SonyCommand.SYSTEM_RET_STATUS.toByte(), request[1], status.toByte())
         }
@@ -1205,12 +1830,7 @@ private class FakeSonyTransport(
                     0x00, 0x14, 0x01, 0x14,
                 )
             } else {
-                byteArrayOf(
-                    SonyCommand.NCASM_RET_CAPABILITY.toByte(),
-                    0x17, 0x02,
-                    0x00, 0x01, 0x14, 0x01,
-                    0x01, 0x01, 0x14, 0x01,
-                )
+                v2NoiseCapability
             }
         SonyCommand.NCASM_GET_STATUS ->
             byteArrayOf(SonyCommand.NCASM_RET_STATUS.toByte(), request[1], 0x00)
@@ -1320,3 +1940,5 @@ private class FakeSonyTransport(
         else -> null
     }
 }
+
+private fun ByteArray.commandId(): Int = first().toInt() and 0xFF

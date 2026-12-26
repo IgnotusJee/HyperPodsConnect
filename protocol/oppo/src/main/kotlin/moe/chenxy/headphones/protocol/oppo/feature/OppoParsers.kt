@@ -132,8 +132,11 @@ object OppoAncParser {
 
         val payload = when (message.command) {
             OppoCommand.responseOf(OppoCommand.QUERY_ANC) -> {
-                if (!message.isSuccess) return null
-                message.payload
+                if (!message.isSuccess || message.payload.size < 4 ||
+                    message.payload[1] != CURRENT_MODE_SELECTOR[0] ||
+                    message.payload[2] != CURRENT_MODE_SELECTOR[1]
+                ) return null
+                message.payload.copyOfRange(1, message.payload.size)
             }
 
             OppoCommand.NOTIFICATION_EVENT -> {

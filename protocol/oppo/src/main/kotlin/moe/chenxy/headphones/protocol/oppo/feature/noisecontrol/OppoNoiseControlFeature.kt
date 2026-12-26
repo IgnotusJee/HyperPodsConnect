@@ -58,6 +58,18 @@ object OppoNoiseControlFeature {
         message: OppoMessage,
     ): DeviceReport.TransparencyVocalEnhancement? {
         if (!message.isComplete) return null
+        if (message.command == OppoCommand.responseOf(OppoCommand.QUERY_ANC)) {
+            val payload = message.payload
+            if (!message.isSuccess || payload.size < 5 ||
+                !payload.copyOfRange(1, 3).contentEquals(OppoAncParser.CURRENT_MODE_SELECTOR) ||
+                payload[3] != 0.toByte()
+            ) return null
+            return when (payload[4].toInt() and 0xFF) {
+                0x01 -> DeviceReport.TransparencyVocalEnhancement(false)
+                0x02 -> DeviceReport.TransparencyVocalEnhancement(true)
+                else -> null
+            }
+        }
         if (
             message.command != OppoCommand.SET_ANC &&
             message.command != OppoCommand.responseOf(OppoCommand.SET_ANC) &&

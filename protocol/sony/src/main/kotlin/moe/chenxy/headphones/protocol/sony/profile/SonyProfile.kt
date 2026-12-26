@@ -56,6 +56,20 @@ object SonyProfile {
         compatibilityLevel = CompatibilityLevel.DETECTED,
     )
 
+    internal fun withWearingEvidence(profile: DeviceProfile): DeviceProfile = profile.copy(
+        features = profile.features + (FeatureId.WEAR_DETECTION to wearingCapability(profile.transport)),
+    )
+
+    private fun wearingCapability(transport: TransportKind) = FeatureCapability(
+        featureId = FeatureId.WEAR_DETECTION,
+        canRead = true,
+        canWrite = false,
+        evidence = EvidenceLevel.VERIFIED,
+        availableOnTransports = setOf(transport),
+        requiresReadback = false,
+        source = "Sony table2 or Auto Play BLE wearing-status read verified",
+    )
+
     fun verified(
         initial: DeviceProfile,
         protocolInfo: SonyProtocolInfo,
@@ -139,15 +153,7 @@ object SonyProfile {
             )
         }
         if (wearingReadVerified) {
-            capabilities[FeatureId.WEAR_DETECTION] = FeatureCapability(
-                featureId = FeatureId.WEAR_DETECTION,
-                canRead = true,
-                canWrite = false,
-                evidence = EvidenceLevel.VERIFIED,
-                availableOnTransports = setOf(initial.transport),
-                requiresReadback = false,
-                source = "Sony table2 or Auto Play BLE wearing-status read verified",
-            )
+            capabilities[FeatureId.WEAR_DETECTION] = wearingCapability(initial.transport)
         }
         return initial.copy(
             model = model,

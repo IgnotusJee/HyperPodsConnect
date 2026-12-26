@@ -96,7 +96,7 @@ object OppoCompatibilityRegistry {
             return FeatureCapability(
                 featureId = id,
                 canRead = supported,
-                canWrite = supported && writable,
+                canWrite = false,
                 evidence = if ((forced || advertised) && supported) {
                     EvidenceLevel.ADVERTISED
                 } else {
