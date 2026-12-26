@@ -10,6 +10,8 @@ import android.util.Log
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -33,8 +35,10 @@ import moe.chenxy.headphones.core.session.SessionState
 import moe.chenxy.headphones.engine.DriverRegistry
 import moe.chenxy.headphones.engine.HeadphoneSessionManager
 import moe.chenxy.headphones.engine.HeadphoneSnapshot
+import moe.chenxy.headphones.engine.SessionTarget
 import moe.chenxy.headphones.engine.SessionRuntimeHost
 import moe.chenxy.headphones.transport.android.AndroidBluetoothTransportFactory
+import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.ipc.HeadphoneIpcContract
 import org.hyperpods.connect.ipc.HeadphoneSnapshotPayload
 import org.hyperpods.connect.ipc.IpcReplayGuard
@@ -60,10 +64,9 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val registry = DriverRegistry()
     private val manager = HeadphoneSessionManager(registry, scope)
-    private val hostInstanceId = UUID.randomUUID().toString()
+    internal val hostInstanceId = UUID.randomUUID().toString()
     private val commandReplayGuard = IpcReplayGuard()
     private lateinit var context: Context
-    private var activeDevice: BluetoothDevice? = null
     private var vendorEventJob: Job? = null
     private var vendorEventGeneration = -1L
 
@@ -96,9 +99,11 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
                                 " detail=${failure.detail?.redactBluetoothAddresses()}"
                         },
                 )
-                attachVendorEvents(value.generationId)
+                attachVendorEvents(value)
                 // Notification and island effects consume the brand-neutral snapshot.
-                HeadphoneSessionCoordinator.onEngineSnapshot(value)
+                withContext(Dispatchers.Main.immediate) {
+                    HeadphoneSessionCoordinator.onEngineSnapshot(value)
+                }
                 publishSnapshot(value)
             }
         }
@@ -109,29 +114,7 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
         }
     }
 
-    fun connect(
-        context: Context,
-        device: BluetoothDevice,
-    ) {
-        initialize(context)
-        activeDevice = device
-        registerDrivers()
-        scope.launch {
-            connect(
-                candidate(device),
-                AndroidBluetoothTransportFactory(
-                    this@BluetoothProcessRuntimeHost.context,
-                    device,
-                    DefaultDriverCatalog.gattDeviceResolver(this@BluetoothProcessRuntimeHost.context),
-                ),
-            )
-        }
-    }
-
-    fun connectAutomatically(
-        context: Context,
-        device: BluetoothDevice,
-    ) {
+    suspend fun connectDevice(context: Context, device: BluetoothDevice, automatic: Boolean): Long? {
         initialize(context)
         registerDrivers()
         val candidate = candidate(device)
@@ -140,30 +123,8 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
             device,
             DefaultDriverCatalog.gattDeviceResolver(this.context),
         )
-        scope.launch {
-            if (manager.autoConnect(candidate, transportFactory) != null) {
-                activeDevice = device
-            }
-        }
-    }
-
-    fun connectFromProfile(
-        context: Context,
-        device: BluetoothDevice,
-    ) {
-        initialize(context)
-        activeDevice = device
-        registerDrivers()
-        scope.launch {
-            connect(
-                candidate(device),
-                AndroidBluetoothTransportFactory(
-                    this@BluetoothProcessRuntimeHost.context,
-                    device,
-                    DefaultDriverCatalog.gattDeviceResolver(this@BluetoothProcessRuntimeHost.context),
-                ),
-            )
-        }
+        return if (automatic) manager.autoConnect(candidate, transportFactory)
+            else manager.connect(candidate, transportFactory)
     }
 
     fun canAutoConnect(
@@ -194,86 +155,48 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
     override suspend fun connect(
         candidate: DeviceCandidate,
         transportFactory: moe.chenxy.headphones.core.transport.TransportFactory,
-    ): Long = manager.connect(candidate, transportFactory)
+    ): Long? = manager.connect(candidate, transportFactory)
 
-    override suspend fun refresh(featureIds: Set<FeatureId>) = manager.refresh(featureIds)
+    override suspend fun refresh(target: SessionTarget, featureIds: Set<FeatureId>) =
+        manager.refresh(target, featureIds)
 
     override suspend fun execute(
+        target: SessionTarget,
         command: FeatureCommand,
         requestId: RequestId?,
-    ): OperationResult = manager.execute(command, requestId)
+    ): OperationResult = manager.execute(target, command, requestId)
 
-    fun executeAsync(command: FeatureCommand, requestId: String? = null) {
+    internal fun commandTarget(value: HeadphoneSnapshot): HeadphoneCommandTarget =
+        HeadphoneCommandTarget(hostInstanceId, value.deviceId.value, value.generationId, value.profile?.vendorId?.value)
+
+    private fun executeAsync(target: SessionTarget, command: FeatureCommand, requestId: String) {
         scope.launch {
-            val callerRequestId = requestId?.let(::RequestId)
-            val initialSnapshot = snapshot.value
-            val generationId = initialSnapshot?.generationId
-            val driverResult = manager.execute(command, callerRequestId)
-            val result = if (callerRequestId != null && driverResult.requestId != callerRequestId) {
-                Log.e(
-                    ENGINE_LOG_TAG,
-                    "driver returned requestId=${driverResult.requestId.value} for " +
-                        "caller requestId=${callerRequestId.value}; normalizing terminal IPC event",
-                )
-                driverResult.copy(requestId = callerRequestId)
-            } else {
-                driverResult
-            }
-            if (requestId == null) return@launch
-
-            val collected = generationId?.let { expectedGeneration ->
-                withTimeoutOrNull(TERMINAL_SNAPSHOT_TIMEOUT_MILLIS) {
-                    snapshot.filterNotNull().first { candidate ->
-                        candidate.matchesTerminalOperation(expectedGeneration, result)
-                    }
+            if (snapshot.value?.matchesReadyTarget(target) != true) return@launch
+            val result = manager.execute(target, command, RequestId(requestId))
+            val collected = withTimeoutOrNull(TERMINAL_SNAPSHOT_TIMEOUT_MILLIS) {
+                snapshot.filterNotNull().first { candidate ->
+                    !candidate.matchesReadyTarget(target) || candidate.matchesTerminalOperation(target, result)
                 }
             }
-            if (collected != null) {
-                publishSnapshot(collected, requestId)
-                return@launch
-            }
-
-            val fallbackBase = snapshot.value
-                ?.takeIf { current -> current.generationId == generationId }
-                ?: initialSnapshot
-            if (fallbackBase == null) {
-                Log.w(
-                    ENGINE_LOG_TAG,
-                    "cannot publish terminal requestId=$requestId because no snapshot is available",
-                )
-                return@launch
-            }
-            val fallback = fallbackBase.withTerminalOperation(
-                command = command,
-                result = result,
-                clockMillis = System.currentTimeMillis(),
-            )
-            Log.w(
-                ENGINE_LOG_TAG,
-                "terminal collector convergence timed out for requestId=$requestId; " +
-                    "publishing result-backed phase=${result.phase}",
-            )
-            publishSnapshot(fallback, requestId)
+            val current = snapshot.value?.takeIf { it.matchesReadyTarget(target) } ?: return@launch
+            val reply = collected?.takeIf { it.matchesTerminalOperation(target, result) }
+                ?: current.withTerminalOperation(target, command, result, System.currentTimeMillis())
+            reply?.let { publishSnapshot(it, requestId) }
         }
     }
 
-    fun refreshAsync(featureIds: Set<FeatureId> = emptySet(), requestId: String? = null) {
+    private fun refreshAsync(target: SessionTarget, featureIds: Set<FeatureId>, requestId: String) {
         scope.launch {
-            manager.refresh(featureIds)
-            publishCurrentSnapshot(requestId)
+            manager.refresh(target, featureIds)
+            snapshot.value?.takeIf { it.matchesSessionTarget(target) }
+                ?.let { publishSnapshot(it, requestId) }
         }
     }
 
-    override suspend fun disconnect(cause: DisconnectCause) {
-        manager.disconnect(cause)
-        vendorEventJob?.cancel()
-        vendorEventJob = null
-        vendorEventGeneration = -1
-        activeDevice = null
-    }
+    override suspend fun disconnect(cause: DisconnectCause) = manager.disconnect(cause)
 
     fun disconnectAsync(cause: DisconnectCause = DisconnectCause.REQUESTED) {
-        scope.launch { disconnect(cause) }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { disconnect(cause) }
     }
 
     suspend fun sendDebugFrame(bytes: ByteArray): Boolean {
@@ -299,16 +222,24 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
         }
     }
 
-    private suspend fun attachVendorEvents(generationId: Long) {
-        if (vendorEventGeneration == generationId) return
-        vendorEventJob?.cancel()
-        vendorEventGeneration = generationId
+    private suspend fun attachVendorEvents(value: HeadphoneSnapshot) {
+        val generation = value.generationId
+        if (value.connection is SessionState.Idle || vendorEventGeneration != generation) {
+            vendorEventJob?.cancel()
+            vendorEventJob = null
+            vendorEventGeneration = -1L
+        }
+        if (vendorEventGeneration == generation || value.connection is SessionState.Idle) return
+        val session = manager.activeSession(SessionTarget(value.deviceId, generation)) ?: return
+        vendorEventGeneration = generation
         vendorEventJob = DriverSessionDiagnostics.attach(
             context = context,
-            session = manager.activeSession(),
+            session = session,
             scope = scope,
-            generationId = generationId,
-            isCurrentGeneration = { snapshot.value?.generationId == generationId },
+            generationId = generation,
+            isCurrentGeneration = {
+                snapshot.value?.let { it.generationId == generation && it.connection !is SessionState.Idle } == true
+            },
         )
     }
 
@@ -317,24 +248,19 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
             if (!isSentFrom(IpcSenderPolicy.commandSenders)) return
             val envelope = intent?.let(HeadphoneIpcContract::decodeCommand) ?: return
             if (!commandReplayGuard.accept(envelope.requestId, envelope.timestamp)) return
-            if (envelope.payload.type == HeadphoneIpcContract.TYPE_REQUEST_SNAPSHOT) {
+            if (IpcCommandValidator.isSnapshotRequest(envelope)) {
                 publishCurrentSnapshot(envelope.requestId)
                 return
             }
-            val current = snapshot.value
-            if (!IpcCommandValidator.targetsCurrentSession(
-                    envelope,
-                    current?.deviceId?.value,
-                    current?.profile?.vendorId?.value,
-                )
-            ) return
-            val command = envelope.payload.toFeatureCommand() ?: return
-            if (command is FeatureCommand.RefreshAll) {
-                refreshAsync(requestId = envelope.requestId)
-            } else if (command is FeatureCommand.Refresh) {
-                refreshAsync(setOf(command.featureId), envelope.requestId)
-            } else {
-                executeAsync(command, envelope.requestId)
+            val current = snapshot.value?.takeIf { it.connection !is SessionState.Idle } ?: return
+            if (!IpcCommandValidator.targetsCurrentSession(envelope, commandTarget(current))) return
+            val validated = envelope.target ?: return
+            val target = SessionTarget(DeviceId(validated.deviceId), validated.generationId)
+            when (val command = envelope.payload.toFeatureCommand()) {
+                null -> return
+                FeatureCommand.RefreshAll -> refreshAsync(target, emptySet(), envelope.requestId)
+                is FeatureCommand.Refresh -> refreshAsync(target, setOf(command.featureId), envelope.requestId)
+                else -> executeAsync(target, command, envelope.requestId)
             }
         }
     }
@@ -360,15 +286,11 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
         )
     }
 
-    private fun ByteArray.toLogHex(): String =
-        joinToString(separator = "") { "%02X".format(it.toInt() and 0xFF) }
-
     private fun String.redactBluetoothAddresses(): String =
         replace(BLUETOOTH_ADDRESS_PATTERN, "<redacted-address>")
 
     private val BLUETOOTH_ADDRESS_PATTERN =
         Regex("(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
 
-    private const val ENGINE_LOG_TAG = "HyperPodsConnect-Engine"
     private const val TERMINAL_SNAPSHOT_TIMEOUT_MILLIS = 2_000L
 }

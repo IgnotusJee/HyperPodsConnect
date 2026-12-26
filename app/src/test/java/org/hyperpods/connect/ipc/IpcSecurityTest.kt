@@ -89,19 +89,45 @@ class IpcSecurityTest {
     }
 
     @Test
-    fun `mutating command requires exact active device and vendor`() {
+    fun `commands reject missing and superseded targets`() {
+        val target = HeadphoneCommandTarget("host-1", "device-1", 7L, "OPPO")
         val valid = IpcCommandEnvelope(
             requestId = "request",
-            deviceId = "device-1",
-            vendorId = "OPPO",
+            target = target,
             timestamp = 1,
             payload = IpcCommandPayload(HeadphoneIpcContract.TYPE_REFRESH_ALL),
         )
 
-        assertTrue(IpcCommandValidator.targetsCurrentSession(valid, "device-1", "OPPO"))
-        assertFalse(IpcCommandValidator.targetsCurrentSession(valid.copy(deviceId = null), "device-1", "OPPO"))
-        assertFalse(IpcCommandValidator.targetsCurrentSession(valid.copy(vendorId = null), "device-1", "OPPO"))
-        assertFalse(IpcCommandValidator.targetsCurrentSession(valid, "device-2", "OPPO"))
-        assertFalse(IpcCommandValidator.targetsCurrentSession(valid, "device-1", "SONY"))
+        assertTrue(IpcCommandValidator.targetsCurrentSession(valid, target))
+        assertFalse(IpcCommandValidator.targetsCurrentSession(valid.copy(target = null), target))
+        listOf(
+            target.copy(hostInstanceId = ""),
+            target.copy(hostInstanceId = "host-restarted"),
+            target.copy(deviceId = " "),
+            target.copy(deviceId = "device-2"),
+            target.copy(generationId = -1),
+            target.copy(generationId = 8),
+            target.copy(vendorId = null),
+            target.copy(vendorId = " "),
+            target.copy(vendorId = "SONY"),
+        ).forEach { wrong ->
+            assertFalse(IpcCommandValidator.targetsCurrentSession(valid.copy(target = wrong), target))
+        }
+    }
+
+    @Test
+    fun `targetless snapshot request remains allowed`() {
+        val request = IpcCommandEnvelope(
+            "snapshot", null, 1L, IpcCommandPayload(HeadphoneIpcContract.TYPE_REQUEST_SNAPSHOT),
+        )
+        assertTrue(IpcCommandValidator.isSnapshotRequest(request))
+        assertFalse(IpcCommandValidator.targetsCurrentSession(request, null))
+    }
+
+    @Test
+    fun `notification token identity changes on device selection reconnect and host restart`() {
+        val a = HeadphoneCommandTarget("host-1", "device-1", 7L, "OPPO")
+        val targets = listOf(a, a.copy(generationId = 8), a.copy(deviceId = "device-2"), a.copy(hostInstanceId = "host-2"))
+        assertEquals(targets.size, targets.map { it.intentIdentifier() }.toSet().size)
     }
 }

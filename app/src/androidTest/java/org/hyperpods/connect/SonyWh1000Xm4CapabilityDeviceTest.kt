@@ -9,6 +9,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import org.hyperpods.connect.ipc.commandTarget
 import org.hyperpods.connect.ipc.HeadphoneIpcContract
 import org.hyperpods.connect.ipc.HeadphoneSnapshotPayload
 import org.hyperpods.connect.ipc.IpcCommandPayload
@@ -51,8 +52,7 @@ class SonyWh1000Xm4CapabilityDeviceTest {
                         "sony:eq:a1",
                     ),
                     requestId = "sony-wh-eq-restore-${UUID.randomUUID()}",
-                    deviceId = initial.deviceId,
-                    vendorId = initial.vendorId,
+                    target = initial.commandTarget(),
                 ),
             )
             Thread.sleep(2_000)
@@ -101,8 +101,7 @@ class SonyWh1000Xm4CapabilityDeviceTest {
                         "NOISE_CANCELLATION",
                     ),
                     requestId = requestId,
-                    deviceId = initial.deviceId,
-                    vendorId = initial.vendorId,
+                    target = initial.commandTarget(),
                 ),
             )
             Thread.sleep(2_000)
@@ -318,8 +317,7 @@ class SonyWh1000Xm4CapabilityDeviceTest {
             HeadphoneIpcContract.commandIntent(
                 command = payload,
                 requestId = "sony-wh-write-${UUID.randomUUID()}",
-                deviceId = target.deviceId,
-                vendorId = target.vendorId,
+                target = target.commandTarget(),
             ),
         )
         Thread.sleep(1_500)
@@ -341,8 +339,7 @@ class SonyWh1000Xm4CapabilityDeviceTest {
             HeadphoneIpcContract.commandIntent(
                 command = payload,
                 requestId = requestId,
-                deviceId = target?.deviceId,
-                vendorId = target?.vendorId,
+                target = target?.commandTarget(),
             ),
         )
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)

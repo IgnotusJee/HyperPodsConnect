@@ -1,15 +1,11 @@
 package org.hyperpods.connect.ipc
 
 internal object IpcCommandValidator {
-    fun targetsCurrentSession(
-        envelope: IpcCommandEnvelope,
-        currentDeviceId: String?,
-        currentVendorId: String?,
-    ): Boolean =
-        !envelope.deviceId.isNullOrBlank() &&
-            !envelope.vendorId.isNullOrBlank() &&
-            currentDeviceId != null &&
-            currentVendorId != null &&
-            envelope.deviceId == currentDeviceId &&
-            envelope.vendorId == currentVendorId
+    fun isSnapshotRequest(envelope: IpcCommandEnvelope): Boolean =
+        envelope.payload.type == HeadphoneIpcContract.TYPE_REQUEST_SNAPSHOT && envelope.target == null
+
+
+    fun targetsCurrentSession(envelope: IpcCommandEnvelope, current: HeadphoneCommandTarget?): Boolean =
+        envelope.payload.type != HeadphoneIpcContract.TYPE_REQUEST_SNAPSHOT &&
+            envelope.target?.let { it.isValid && it == current } == true
 }

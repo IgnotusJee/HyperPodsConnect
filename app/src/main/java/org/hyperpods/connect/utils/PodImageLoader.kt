@@ -21,7 +21,7 @@ object PodImageLoader {
         resource: PodImageResource,
         fallbackResId: Int,
     ): Bitmap? {
-        val earphone = runCatching { PodImagePrefs.findOrLatest(prefs, address) }.getOrNull()
+        val earphone = runCatching { PodImagePrefs.find(prefs, address) }.getOrNull()
         val custom = runCatching {
             earphone?.imageUri(resource)?.let { uri -> decodeUri(context, uri) }
         }.getOrNull()
@@ -44,7 +44,7 @@ object PodImageLoader {
         customFallbackResource: PodImageResource,
         fallbackResId: Int,
     ): Bitmap? {
-        val earphone = runCatching { PodImagePrefs.findOrLatest(prefs, address) }.getOrNull()
+        val earphone = runCatching { PodImagePrefs.find(prefs, address) }.getOrNull()
         val custom = runCatching {
             earphone?.imageUri(resource)?.let { uri -> decodeUri(context, uri) }
                 ?: earphone?.imageUri(customFallbackResource)?.let { uri -> decodeUri(context, uri) }
@@ -91,7 +91,7 @@ object PodImageLoader {
         prefs: SharedPreferences,
         address: String,
     ): Bitmap? {
-        val earphone = runCatching { PodImagePrefs.findOrLatest(prefs, address) }.getOrNull()
+        val earphone = runCatching { PodImagePrefs.find(prefs, address) }.getOrNull()
             ?: return null
         return earphone.settingsHeroArtworkPaths().firstNotNullOfOrNull { path ->
             runCatching { decodeUri(context, path.toImageUri()) }.getOrNull()
@@ -142,7 +142,7 @@ object PodImageLoader {
         resources: List<PodImageResource>,
         fallbackResId: Int,
     ): Bitmap? {
-        val earphone = runCatching { PodImagePrefs.findOrLatest(prefs, address) }.getOrNull()
+        val earphone = runCatching { PodImagePrefs.find(prefs, address) }.getOrNull()
         resources.firstNotNullOfOrNull { resource ->
             runCatching {
                 earphone?.imageUri(resource)?.let { uri -> decodeUri(context, uri) }

@@ -1,6 +1,11 @@
 package moe.chenxy.headphones.transport.android
 
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.take
@@ -19,9 +24,11 @@ import moe.chenxy.headphones.core.transport.TransportWriteResult
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class GattTransportTest {
     @Test
     fun `open serialises connect mtu discovery and CCCD subscription`() = runBlocking {
@@ -384,6 +391,176 @@ class GattTransportTest {
         assertEquals(1, fake.maxOutstanding.get())
         assertEquals(40, fake.writes.size)
         transport.close()
+    }
+
+    @Test
+    fun `late read and queued write cannot deliver data or fail the replacement`() = runTest {
+        val old = FakeGattClient()
+        val replacement = FakeGattClient()
+        val clients = ArrayDeque(listOf(old, replacement))
+        val transport = GattTransport(spec(), { clients.removeFirst() }, StandardTestDispatcher(testScheduler))
+        val incoming = mutableListOf<ByteArray>()
+        backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) { transport.incoming.collect(incoming::add) }
+        transport.open()
+        old.blockedOperation = "read"
+        val read = async(start = CoroutineStart.UNDISPATCHED) { transport.read() }
+        val queued = async(start = CoroutineStart.UNDISPATCHED) { transport.write(byteArrayOf(7)) }
+        old.emit(GattCallbackEvent.CharacteristicRead(old.generationId, FakeGattClient.RX_UUID, byteArrayOf(9), 0))
+        transport.close()
+        transport.open()
+        repeat(65) {
+            old.emit(GattCallbackEvent.ServicesDiscovered(old.generationId, 0))
+            old.emit(GattCallbackEvent.Notification(old.generationId, FakeGattClient.RX_UUID, byteArrayOf(9)))
+        }
+        assertTrue(read.await() is GattReadResult.Rejected)
+        assertTrue(queued.await() is TransportWriteResult.Rejected)
+        assertTrue(incoming.isEmpty())
+        assertTrue(replacement.writes.isEmpty())
+        assertEquals(TransportState.Open, transport.state.value)
+        transport.close()
+    }
+
+    @Test
+    fun `close during old write interrupts the remaining chunks without failing new link`() = runTest {
+        val old = FakeGattClient()
+        val newer = FakeGattClient()
+        val clients = ArrayDeque(listOf(old, newer))
+        val transport = GattTransport(spec(), { clients.removeFirst() }, StandardTestDispatcher(testScheduler))
+        transport.open()
+        old.blockedOperation = "write"
+        val pending = async(start = CoroutineStart.UNDISPATCHED) { transport.write(ByteArray(300)) }
+        assertEquals(1, old.writes.size)
+        transport.close()
+        transport.open()
+        old.emitWrite()
+        assertTrue(pending.await() is TransportWriteResult.Rejected)
+        assertEquals(1, old.writes.size)
+        assertEquals(0, newer.writes.size)
+        assertEquals(TransportState.Open, transport.state.value)
+        transport.close()
+    }
+
+    @Test
+    fun `close during factory creation discards client and preserves Closed`() = runTest {
+        val discarded = FakeGattClient()
+        val replacement = FakeGattClient()
+        lateinit var transport: GattTransport
+        var calls = 0
+        transport = GattTransport(spec(), {
+            if (calls++ == 0) {
+                runBlocking { transport.close() }
+                discarded
+            } else replacement
+        })
+        transport.open()
+        assertTrue(discarded.operations.isEmpty())
+        assertEquals(1, discarded.closeCount.get())
+        assertEquals(TransportState.Closed, transport.state.value)
+        transport.open()
+        assertEquals(TransportState.Open, transport.state.value)
+        transport.close()
+    }
+
+    @Test
+    fun `factory failure publishes Failed only for a live opening`() = runTest {
+        lateinit var transport: GattTransport
+        var closeDuringCreate = false
+        transport = GattTransport(spec(), {
+            if (closeDuringCreate) runBlocking { transport.close() }
+            error("factory error")
+        })
+        transport.open()
+        assertEquals("factory error", (transport.state.value as TransportState.Failed).failure.detail)
+        closeDuringCreate = true
+        transport.open()
+        assertEquals(TransportState.Closed, transport.state.value)
+    }
+
+    @Test
+    fun `close during outstanding open cannot republish Open`() = runTest {
+        val old = FakeGattClient().apply { blockedOperation = "connect" }
+        val replacement = FakeGattClient()
+        val clients = ArrayDeque(listOf(old, replacement))
+        val transport = GattTransport(spec(), { clients.removeFirst() })
+        val opening = async(start = CoroutineStart.UNDISPATCHED) { transport.open() }
+        transport.close()
+        old.emit(GattCallbackEvent.ConnectionStateChanged(old.generationId, 0, GattLinkState.CONNECTED))
+        opening.await()
+        assertEquals(TransportState.Closed, transport.state.value)
+        transport.open()
+        assertEquals(TransportState.Open, transport.state.value)
+        assertEquals(1, old.closeCount.get())
+        transport.close()
+    }
+
+    @Test
+    fun `disconnect after final CCCD success retires opening before it can publish Open`() = runTest {
+        val old = FakeGattClient().apply { blockedOperation = "descriptor" }
+        val replacement = FakeGattClient()
+        val clients = ArrayDeque(listOf(old, replacement))
+        val transport = GattTransport(spec(), { clients.removeFirst() }, StandardTestDispatcher(testScheduler))
+        val states = mutableListOf<TransportState>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            transport.state.collect(states::add)
+        }
+        val opening = async { transport.open() }
+        runCurrent()
+        assertEquals(listOf("descriptor"), old.outstanding.toList())
+        old.emit(GattCallbackEvent.DescriptorWrite(
+            old.generationId, FakeGattClient.RX_UUID, FakeGattClient.CCCD_UUID, 0,
+        ))
+        old.emitDisconnect()
+        opening.await()
+
+        assertTrue(transport.state.value is TransportState.Failed)
+        assertFalse(TransportState.Open in states)
+        assertEquals(1, old.closeCount.get())
+        transport.open()
+        assertEquals(TransportState.Open, transport.state.value)
+        assertEquals(0, replacement.closeCount.get())
+        transport.close()
+    }
+
+    @Test
+    fun `both queues fail only their live generation on overflow during opening and open`() = runTest {
+        for (duringOpening in listOf(false, true)) {
+            for (notifications in listOf(false, true)) {
+                val old = FakeGattClient().apply { if (duringOpening) blockedOperation = "connect" }
+                val newer = FakeGattClient()
+                val clients = ArrayDeque(listOf(old, newer))
+                val transport = GattTransport(spec(), { clients.removeFirst() }, StandardTestDispatcher(testScheduler))
+                val opening = async(start = CoroutineStart.UNDISPATCHED) { transport.open() }
+                repeat(66) {
+                    old.emit(if (notifications) GattCallbackEvent.Notification(
+                        old.generationId, FakeGattClient.RX_UUID, byteArrayOf(3),
+                    ) else GattCallbackEvent.ServicesDiscovered(old.generationId, 0))
+                }
+                opening.await()
+                val failure = (transport.state.value as TransportState.Failed).failure
+                assertEquals(DisconnectCause.TRANSPORT_ERROR, failure.cause)
+                assertEquals(if (notifications) "GATT notification queue overflow" else "GATT callback queue overflow", failure.detail)
+                assertEquals(1, old.closeCount.get())
+                transport.open()
+                assertEquals(TransportState.Open, transport.state.value)
+                transport.close()
+                runCurrent()
+            }
+        }
+    }
+
+    @Test
+    fun `unsolicited no response write callbacks do not occupy bounded queue`() = runTest {
+        val fake = FakeGattClient()
+        val transport = GattTransport(spec(writeMode = GattWriteMode.WITHOUT_RESPONSE), { fake })
+        transport.open()
+        repeat(200) { fake.emitWrite() }
+        assertEquals(TransportState.Open, transport.state.value)
+        transport.close()
+    }
+
+    @Test
+    fun `direct GATT resolver also declines an empty connected group`() = runTest {
+        assertNull(AndroidGattDeviceResolver.DIRECT.resolve(emptyList(), spec()))
     }
 
     private fun transport(

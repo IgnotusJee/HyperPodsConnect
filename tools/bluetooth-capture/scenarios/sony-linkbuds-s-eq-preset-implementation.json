@@ -1,7 +1,7 @@
 {
   "id": "sony-linkbuds-s-eq-preset-implementation",
   "deviceAlias": "sony-linkbuds-s-01",
-  "appPackage": "moe.chenxy.oppopods",
+  "appPackage": "org.hyperpods.connect",
   "expectedAppVersion": "2.0.7",
   "mode": "automated-whitelist",
   "transportCandidates": [

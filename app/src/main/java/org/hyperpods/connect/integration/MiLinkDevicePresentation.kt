@@ -134,11 +134,7 @@ internal fun miLinkSpatialModeForBinary(
     val allowed = feature.options.mapTo(linkedSetOf()) { it.value }
     return when (binaryState) {
         0 -> SpatialAudioMode.OFF.takeIf { it.name in allowed }
-        1 -> when {
-            SpatialAudioMode.FIXED.name in allowed -> SpatialAudioMode.FIXED
-            SpatialAudioMode.HEAD_TRACKING.name in allowed -> SpatialAudioMode.HEAD_TRACKING
-            else -> null
-        }
+        1 -> SpatialAudioMode.FIXED.takeIf { it.name in allowed }
         else -> null
     }
 }

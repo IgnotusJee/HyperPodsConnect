@@ -21,6 +21,7 @@ data class FeaturePresentation(
 )
 
 data class HeadphonePresentationState(
+    val hostInstanceId: String? = null,
     val deviceId: String? = null,
     val generationId: Long = -1L,
     val emittedAtMillis: Long = -1L,
@@ -58,6 +59,7 @@ fun HeadphoneUiState.toPresentationState(): HeadphonePresentationState {
         )
     }
     return HeadphonePresentationState(
+        hostInstanceId = hostInstanceId,
         deviceId = deviceId,
         generationId = generationId,
         emittedAtMillis = emittedAtMillis,

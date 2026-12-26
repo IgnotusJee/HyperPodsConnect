@@ -1,7 +1,9 @@
 package moe.chenxy.headphones.engine
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +29,7 @@ import moe.chenxy.headphones.core.feature.BatteryState
 import moe.chenxy.headphones.core.feature.DeviceProfile
 import moe.chenxy.headphones.core.feature.FeatureId
 import moe.chenxy.headphones.core.feature.HeadphoneState
+import moe.chenxy.headphones.core.operation.FailureReason
 import moe.chenxy.headphones.core.operation.FeatureCommand
 import moe.chenxy.headphones.core.operation.OperationEvent
 import moe.chenxy.headphones.core.operation.OperationPhase
@@ -179,7 +182,7 @@ class HeadphoneSessionManagerTest {
         manager.connect(candidate("11:22:33:44:55:66"), unusedFactory)
         val requestId = RequestId("ipc-request-42")
 
-        val result = manager.execute(FeatureCommand.SetLowLatency(true), requestId)
+        val result = manager.execute(firstTarget, FeatureCommand.SetLowLatency(true), requestId)
         runCurrent()
 
         assertEquals(requestId, provider.sessions.single().lastExecuteRequestId)
@@ -193,7 +196,7 @@ class HeadphoneSessionManagerTest {
         val manager = manager(FakeProvider())
         val requestId = RequestId("ipc-no-session")
 
-        val result = manager.execute(FeatureCommand.SetLowLatency(true), requestId)
+        val result = manager.execute(firstTarget, FeatureCommand.SetLowLatency(true), requestId)
 
         assertEquals(requestId, result.requestId)
         assertEquals(moe.chenxy.headphones.core.operation.FailureReason.NOT_CONNECTED, result.failure)
@@ -216,7 +219,7 @@ class HeadphoneSessionManagerTest {
             session.nextExecutePhase = phase
             session.nextExecuteFailure = failure
 
-            val result = manager.execute(FeatureCommand.SetLowLatency(true), requestId)
+            val result = manager.execute(firstTarget, FeatureCommand.SetLowLatency(true), requestId)
             runCurrent()
 
             assertEquals(requestId, result.requestId)
@@ -238,7 +241,7 @@ class HeadphoneSessionManagerTest {
         val requestId = RequestId("ipc-old-generation")
 
         val pending = async {
-            manager.execute(FeatureCommand.SetLowLatency(true), requestId)
+            manager.execute(firstTarget, FeatureCommand.SetLowLatency(true), requestId)
         }
         old.executeStarted!!.await()
         manager.connect(candidate("AA:BB:CC:DD:EE:FF"), unusedFactory)
@@ -345,6 +348,237 @@ class HeadphoneSessionManagerTest {
         assertTrue(manager.snapshot.value?.connection is SessionState.Ready)
     }
 
+    @Test
+    fun `unsupported explicit candidate preserves active opening and retrying owners`() = runTest {
+        val unsupported = candidate("00:11:22:33:44:55").copy(displayName = "Unsupported")
+        val first = candidate("11:22:33:44:55:66")
+        val open = CompletableDeferred<Unit>()
+        val retry = CompletableDeferred<Unit>()
+        val provider = FakeProvider(connectFailure = DisconnectCause.LINK_LOST, openGate = open)
+        val manager = HeadphoneSessionManager(
+            DriverRegistry(listOf(provider)), backgroundScope,
+            reconnectPolicy = ReconnectPolicy(maxAttempts = 1),
+            delayForReconnect = { retry.await() },
+        )
+        val pending = async { manager.connect(first, unusedFactory) }
+        runCurrent()
+        val opening = manager.snapshot.value
+        assertNull(manager.connect(unsupported, unusedFactory))
+        assertSame(opening, manager.snapshot.value)
+        open.complete(Unit)
+        pending.await()
+        runCurrent()
+        val retrying = manager.snapshot.value
+        assertTrue(retrying?.connection is SessionState.Reconnecting)
+        assertNull(manager.connect(unsupported, unusedFactory))
+        assertSame(retrying, manager.snapshot.value)
+        assertNull(manager.autoConnect(unsupported, unusedFactory))
+        assertSame(retrying, manager.snapshot.value)
+        manager.disconnect()
+        retry.complete(Unit)
+        runCurrent()
+        assertEquals(1, provider.sessions.size)
+        assertTrue(manager.snapshot.value?.connection is SessionState.Idle)
+
+        val readyManager = manager(FakeProvider())
+        readyManager.connect(first, unusedFactory)
+        val ready = readyManager.snapshot.value
+        assertNull(readyManager.connect(unsupported, unusedFactory))
+        assertSame(ready, readyManager.snapshot.value)
+    }
+
+    @Test
+    fun `unsupported idle candidate is diagnostic only and auto connect leaves it untouched`() = runTest {
+        val manager = manager(FakeProvider())
+        val unsupported = candidate("00:11:22:33:44:55").copy(displayName = "Unsupported")
+        assertNull(manager.autoConnect(unsupported, unusedFactory))
+        assertNull(manager.snapshot.value)
+        assertNull(manager.connect(unsupported, unusedFactory))
+        val diagnostic = manager.snapshot.value!!
+        assertEquals(FailureCategory.UNSUPPORTED_DEVICE, (diagnostic.connection as SessionState.Failed).category)
+        assertNull(manager.activeSession())
+        assertNull(manager.autoConnect(unsupported, unusedFactory))
+        assertSame(diagnostic, manager.snapshot.value)
+        assertNull(manager.connect(unsupported, unusedFactory))
+        assertEquals(diagnostic.generationId + 1, manager.snapshot.value?.generationId)
+    }
+
+    @Test
+    fun `duplicate during creation reuses reservation and discarded creation closes once`() = runTest {
+        val creation = CompletableDeferred<Unit>()
+        val provider = FakeProvider(creationGate = creation)
+        val manager = manager(provider)
+        val candidate = candidate("11:22:33:44:55:66")
+        val first = async { manager.connect(candidate, unusedFactory) }
+        runCurrent()
+        assertEquals(1L, manager.connect(candidate, unusedFactory))
+        assertEquals(1, provider.sessions.size)
+        manager.disconnect()
+        assertTrue(manager.snapshot.value?.connection is SessionState.Idle)
+        creation.complete(Unit)
+        assertEquals(1L, first.await())
+        val discarded = provider.sessions.single()
+        assertEquals(0, discarded.connectCount)
+        assertEquals(1, discarded.disconnectCount)
+        assertEquals(DisconnectCause.REQUESTED, discarded.disconnectCause)
+        discarded.emitReady()
+        runCurrent()
+        assertTrue(manager.snapshot.value?.connection is SessionState.Idle)
+    }
+
+    @Test
+    fun `replacement reserves during blocked old close and disconnect invalidates the pending open`() = runTest {
+        val open = CompletableDeferred<Unit>()
+        val close = CompletableDeferred<Unit>()
+        val provider = FakeProvider(openGate = open, closeGate = close)
+        val manager = manager(provider)
+        val a = async { manager.connect(candidate("11:22:33:44:55:66"), unusedFactory) }
+        runCurrent()
+        val old = provider.sessions.single()
+        assertEquals(1, old.connectCount)
+        val b = async { manager.connect(candidate("AA:BB:CC:DD:EE:FF"), unusedFactory) }
+        runCurrent()
+        assertEquals(1, provider.sessions.size)
+        assertEquals(2L, manager.snapshot.value?.generationId)
+        val disconnect = async { manager.disconnect() }
+        runCurrent()
+        assertTrue(manager.snapshot.value?.connection is SessionState.Idle)
+        old.emitReady()
+        close.complete(Unit)
+        disconnect.await()
+        a.await()
+        b.await()
+        assertEquals(1, provider.sessions.size)
+        assertEquals(1, old.disconnectCount)
+        assertTrue(manager.snapshot.value?.connection is SessionState.Idle)
+    }
+
+    @Test
+    fun `replacement opens only after the superseded opening session closes`() = runTest {
+        val open = CompletableDeferred<Unit>()
+        val close = CompletableDeferred<Unit>()
+        val provider = FakeProvider(openGate = open, closeGate = close)
+        val manager = manager(provider)
+        val a = async { manager.connect(candidate("11:22:33:44:55:66"), unusedFactory) }
+        runCurrent()
+        val old = provider.sessions.single()
+        val b = async { manager.connect(candidate("AA:BB:CC:DD:EE:FF"), unusedFactory) }
+        runCurrent()
+        assertEquals(1, provider.sessions.size)
+        assertEquals(1, old.disconnectCount)
+        assertEquals(2L, manager.snapshot.value?.generationId)
+        close.complete(Unit)
+        open.complete(Unit)
+        assertEquals(1L, a.await())
+        assertEquals(2L, b.await())
+        assertEquals(DisconnectCause.SUPERSEDED, old.disconnectCause)
+        assertEquals(2, provider.sessions.size)
+        assertTrue(manager.snapshot.value?.connection is SessionState.Ready)
+    }
+
+    @Test
+    fun `commands and refresh admitted from A cannot reach B or a new A`() = runTest {
+        for (replacement in listOf("AA:BB:CC:DD:EE:FF", "11:22:33:44:55:66")) {
+            val provider = FakeProvider()
+            val manager = manager(provider)
+            manager.connect(candidate("11:22:33:44:55:66"), unusedFactory)
+            val old = provider.sessions.single()
+            old.executeGate = CompletableDeferred()
+            val inFlight = async {
+                manager.execute(firstTarget, FeatureCommand.SetLowLatency(true), RequestId("in-flight"))
+            }
+            runCurrent()
+            val queued = async(start = CoroutineStart.UNDISPATCHED) {
+                manager.execute(firstTarget, FeatureCommand.SetLowLatency(false), RequestId("queued"))
+            }
+            manager.disconnect()
+            manager.connect(candidate(replacement), unusedFactory)
+            val current = provider.sessions.last()
+            for ((id, task) in listOf("in-flight" to inFlight, "queued" to queued)) {
+                val result = task.await()
+                assertEquals(RequestId(id), result.requestId)
+                assertEquals(FailureReason.GENERATION_INVALIDATED, result.failure)
+            }
+            assertEquals(FailureReason.GENERATION_INVALIDATED,
+                manager.execute(firstTarget, FeatureCommand.SetLowLatency(true)).failure)
+            manager.refresh(firstTarget, emptySet())
+            assertEquals(0, current.executeCount)
+            assertEquals(0, current.refreshCount)
+            assertEquals(1, old.executeCount)
+        }
+    }
+
+    @Test
+    fun `matching refresh enters only a Ready session and is canceled on replacement`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val provider = FakeProvider(openGate = gate)
+        val manager = manager(provider)
+        val first = candidate("11:22:33:44:55:66")
+        val opening = async { manager.connect(first, unusedFactory) }
+        runCurrent()
+        val old = provider.sessions.single()
+        old.emitOpening()
+        runCurrent()
+        assertTrue(manager.snapshot.value?.connection is SessionState.TransportConnecting)
+        manager.refresh(firstTarget, emptySet())
+        assertEquals(0, old.refreshCount)
+
+        gate.complete(Unit)
+        opening.await()
+        old.refreshGate = CompletableDeferred()
+        val refresh = async { manager.refresh(firstTarget, emptySet()) }
+        runCurrent()
+        assertEquals(1, old.refreshCount)
+        manager.connect(candidate("AA:BB:CC:DD:EE:FF"), unusedFactory)
+        refresh.await()
+        assertTrue(old.refreshCancelled)
+        assertEquals(0, provider.sessions.last().refreshCount)
+    }
+
+    @Test
+    fun `refresh stays outside driver during Failed Reconnecting and Idle`() = runTest {
+        for (retry in listOf(false, true)) {
+            val provider = FakeProvider(connectFailure = DisconnectCause.LINK_LOST)
+            val manager = HeadphoneSessionManager(
+                DriverRegistry(listOf(provider)),
+                backgroundScope,
+                reconnectPolicy = ReconnectPolicy(maxAttempts = if (retry) 1 else 0),
+                delayForReconnect = { CompletableDeferred<Unit>().await() },
+            )
+            manager.connect(candidate("11:22:33:44:55:66"), unusedFactory)
+            val state = manager.snapshot.value?.connection
+            assertTrue(if (retry) state is SessionState.Reconnecting else state is SessionState.Failed)
+            manager.refresh(firstTarget, emptySet())
+            assertEquals(0, provider.sessions.single().refreshCount)
+            manager.disconnect()
+            assertTrue(manager.snapshot.value?.connection is SessionState.Idle)
+            manager.refresh(firstTarget, emptySet())
+            assertEquals(0, provider.sessions.single().refreshCount)
+        }
+    }
+
+    @Test
+    fun `ordinary command cancellation preserves request and generation`() = runTest {
+        val provider = FakeProvider()
+        val manager = manager(provider)
+        manager.connect(candidate("11:22:33:44:55:66"), unusedFactory)
+        val session = provider.sessions.single()
+        session.executeGate = CompletableDeferred()
+        val id = RequestId("cancelled")
+        val received = CompletableDeferred<OperationResult>()
+        val caller = launch(start = CoroutineStart.UNDISPATCHED) {
+            received.complete(manager.execute(firstTarget, FeatureCommand.SetLowLatency(true), id))
+        }
+        runCurrent()
+        caller.cancel()
+        val result = received.await()
+        assertEquals(id, result.requestId)
+        assertEquals(FailureReason.CANCELLED, result.failure)
+        assertTrue(manager.snapshot.value?.connection is SessionState.Ready)
+    }
+
+    private val firstTarget = SessionTarget(DeviceId.fromAddress("11:22:33:44:55:66"), 1L)
+
     private fun kotlinx.coroutines.test.TestScope.manager(
         provider: FakeProvider,
         clock: () -> Long = System::currentTimeMillis,
@@ -382,11 +616,14 @@ private class FakeProvider(
     private val connectFailure: DisconnectCause? = null,
     private val connectFailures: List<DisconnectCause?>? = null,
     private val confidence: DetectionConfidence = DetectionConfidence.TRANSPORT_EVIDENCE,
+    private val creationGate: CompletableDeferred<Unit>? = null,
+    private val openGate: CompletableDeferred<Unit>? = null,
+    private val closeGate: CompletableDeferred<Unit>? = null,
 ) : HeadphoneDriverProvider {
     override val vendorId: VendorId = VendorId.OPPO
     val sessions = mutableListOf<FakeSession>()
 
-    override fun inspect(candidate: DeviceCandidate) = DetectionEvidence(
+    override fun inspect(candidate: DeviceCandidate) = if (candidate.displayName == "Unsupported") null else DetectionEvidence(
         vendorId,
         confidence,
         listOf("test"),
@@ -395,13 +632,17 @@ private class FakeProvider(
 
     override suspend fun createSession(context: DriverSessionContext): HeadphoneSession {
         val failure = connectFailures?.getOrNull(sessions.size) ?: connectFailure
-        return FakeSession(context.candidate, failure).also(sessions::add)
+        val session = FakeSession(context.candidate, failure, openGate, closeGate).also(sessions::add)
+        creationGate?.await()
+        return session
     }
 }
 
 private class FakeSession(
     private val candidate: DeviceCandidate,
     private val connectFailure: DisconnectCause?,
+    private val openGate: CompletableDeferred<Unit>?,
+    private val closeGate: CompletableDeferred<Unit>?,
 ) : HeadphoneSession {
     private val _connection = MutableStateFlow<SessionState>(
         SessionState.Idle(candidate.identity.id, 1),
@@ -413,6 +654,12 @@ private class FakeSession(
     override val state: StateFlow<HeadphoneState> = _state.asStateFlow()
     private val _operations = MutableSharedFlow<OperationEvent>(extraBufferCapacity = 8)
     override val operations: Flow<OperationEvent> = _operations.asSharedFlow()
+    var connectCount = 0
+    var disconnectCount = 0
+    var executeCount = 0
+    var refreshCount = 0
+    var refreshGate: CompletableDeferred<Unit>? = null
+    var refreshCancelled = false
     var disconnectCause: DisconnectCause? = null
     var lastExecuteRequestId: RequestId? = null
     var executeStarted: CompletableDeferred<Unit>? = null
@@ -421,6 +668,8 @@ private class FakeSession(
     var nextExecuteFailure: moe.chenxy.headphones.core.operation.FailureReason? = null
 
     override suspend fun connect() {
+        connectCount++
+        openGate?.await()
         _connection.value = if (connectFailure == null) {
             SessionState.Ready(candidate.identity.id, 1, TransportKind.CLASSIC_SPP)
         } else {
@@ -433,9 +682,18 @@ private class FakeSession(
         }
     }
 
-    override suspend fun refresh(featureIds: Set<FeatureId>) = Unit
+    override suspend fun refresh(featureIds: Set<FeatureId>) {
+        refreshCount++
+        try {
+            refreshGate?.await()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            refreshCancelled = true
+            throw cancelled
+        }
+    }
 
     override suspend fun execute(command: FeatureCommand, requestId: RequestId?): OperationResult {
+        executeCount++
         val id = requestId ?: RequestId("fake")
         lastExecuteRequestId = id
         executeStarted?.complete(Unit)
@@ -454,8 +712,18 @@ private class FakeSession(
     }
 
     override suspend fun disconnect(cause: DisconnectCause) {
+        disconnectCount++
+        closeGate?.await()
         disconnectCause = cause
         _connection.value = SessionState.Idle(candidate.identity.id, 1)
+    }
+
+    fun emitReady() {
+        _connection.value = SessionState.Ready(candidate.identity.id, 1, TransportKind.CLASSIC_SPP)
+    }
+
+    fun emitOpening() {
+        _connection.value = SessionState.TransportConnecting(candidate.identity.id, 1, TransportKind.CLASSIC_SPP)
     }
 
     fun emitState(value: HeadphoneState) {

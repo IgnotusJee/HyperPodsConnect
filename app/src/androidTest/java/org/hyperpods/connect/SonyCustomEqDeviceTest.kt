@@ -10,6 +10,7 @@ import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import org.hyperpods.connect.ipc.EqualizerCurvePayload
+import org.hyperpods.connect.ipc.commandTarget
 import org.hyperpods.connect.ipc.HeadphoneIpcContract
 import org.hyperpods.connect.ipc.HeadphoneSnapshotPayload
 import org.hyperpods.connect.ipc.IpcCommandPayload
@@ -476,8 +477,7 @@ class SonyCustomEqDeviceTest {
             HeadphoneIpcContract.commandIntent(
                 command = payload,
                 requestId = requestId,
-                deviceId = target?.deviceId,
-                vendorId = target?.vendorId,
+                target = target?.commandTarget(),
             ),
         )
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)

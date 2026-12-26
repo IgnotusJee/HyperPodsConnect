@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import moe.chenxy.headphones.core.device.DeviceId
 import moe.chenxy.headphones.core.feature.BatteryComponent
 import moe.chenxy.headphones.core.feature.BatteryState
 import moe.chenxy.headphones.core.feature.FeatureId
@@ -28,6 +29,7 @@ import moe.chenxy.headphones.core.operation.OperationEvent
 import moe.chenxy.headphones.core.session.DisconnectCause
 import moe.chenxy.headphones.core.session.SessionState
 import moe.chenxy.headphones.engine.HeadphoneSnapshot
+import moe.chenxy.headphones.engine.SessionTarget
 import org.hyperpods.connect.BuildConfig
 import org.hyperpods.connect.config.ConfigManager
 import org.hyperpods.connect.hook.Log
@@ -43,6 +45,7 @@ import org.hyperpods.connect.utils.miuiStrongToast.MiuiStrongToastUtil
 import org.hyperpods.connect.utils.miuiStrongToast.MiuiStrongToastUtil.cancelPodsNotificationByMiuiBt
 import org.hyperpods.connect.integration.HeadphoneBatteryPresentation
 import org.hyperpods.connect.ipc.HeadphoneActionContract
+import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.integration.BatterySlotPresentation
 
 /**
@@ -63,22 +66,20 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
     private var isConnected = false
     private var lastTempBatt = 0
     private lateinit var currentHeadphoneBatteryPresentation: HeadphoneBatteryPresentation
-    private var currentAnc = 1
-    private var currentGameMode = false
     private var autoGameModeEnabled = false
-    private var lastGameModeStatusUpdateMs = 0L
     private var lastKnownCaseBattery = 0
     private var lastKnownCaseCharging = false
     private var cachedDeviceName = ""
     private var currentTopology: String? = null
     private var canCycleNoiseControl = false
-    private var availableNoiseControlModes: Set<String> = emptySet()
     private var currentProfileGroupId: Int? = null
     private var receiverRegistered = false
     private var currentWearStatus = WearStatus()
     private val rawHexSessionGate = RawHexSessionGate(BuildConfig.ALLOW_RAW_PROTOCOL_CONSOLE)
 
-    private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private data class Selection(val device: BluetoothDevice, val profileGroupId: Int?)
+    private val pendingSelections = mutableMapOf<DeviceId, Selection>()
     private var readyGeneration = -1L
     private val connectedPopupCoordinator = ConnectedPopupCoordinator()
     private val presentationController = HeadphonePresentationController(this)
@@ -98,13 +99,14 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
             HeadphoneActionContract.ACTION_AUTO_GAME_MODE_CHANGED ->
                 autoGameModeEnabled = intent.getBooleanExtra("enabled", autoGameModeEnabled)
             HeadphoneActionContract.ACTION_GAME_MODE_IMPLEMENTATION_CHANGED -> Unit
-            HeadphoneActionContract.ACTION_CYCLE_ANC -> cycleAnc()
+            HeadphoneActionContract.ACTION_CYCLE_ANC -> ownedSnapshot(intent)?.let(::cycleAnc)
             HeadphoneActionContract.ACTION_CONFIG_CHANGED -> {
                 ConfigManager.refreshFromPrefs(mPrefs)
-                if (
-                    "ADAPTIVE" !in availableNoiseControlModes &&
-                    currentAnc == 4
-                ) setANCMode(2)
+                val snapshot = ownedSnapshot(intent) ?: return
+                val noise = snapshot.profile?.capability(FeatureId.NOISE_CONTROL)
+                if ("ADAPTIVE" !in noise?.allowedValues.orEmpty() &&
+                    snapshot.state.noiseControl.confirmed == CoreNoiseControlMode.ADAPTIVE
+                ) launchCommand(snapshot, FeatureCommand.SetNoiseControl(CoreNoiseControlMode.NOISE_CANCELLATION), "anc control")
             }
             HeadphoneActionContract.ACTION_RFCOMM_LOG_CONNECT -> {
                 if (!RfcommLog.isEnabled()) RfcommLog.setEnabled(true, mContext)
@@ -190,9 +192,6 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
         }
 
         mContext = context
-        mDevice = device
-        currentProfileGroupId = profileGroupId
-        cachedDeviceName = device.name ?: ""
 
         if (!receiverRegistered) {
             context.registerReceiver(broadcastReceiver, IntentFilter().apply {
@@ -209,54 +208,52 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
             receiverRegistered = true
         }
 
-        isConnected = true
+        val id = DeviceId.fromAddress(device.address)
+        val selection = Selection(device, profileGroupId)
+        pendingSelections[id] = selection
         lifecycleScope.launch {
-            if (!profileConnected) delay(500)
-            if (isConnected) {
-                if (profileConnected) {
-                    BluetoothProcessRuntimeHost.connectFromProfile(
-                        context,
-                        device,
-                    )
-                } else if (automatic) {
-                    BluetoothProcessRuntimeHost.connectAutomatically(
-                        context,
-                        device,
-                    )
-                } else {
-                    BluetoothProcessRuntimeHost.connect(
-                        context,
-                        device,
-                    )
-                }
+            val generation = BluetoothProcessRuntimeHost.connectDevice(context, device, automatic)
+            if (pendingSelections[id] === selection &&
+                (generation == null || BluetoothProcessRuntimeHost.snapshot.value?.generationId != generation)
+            ) {
+                pendingSelections.remove(id)
             }
         }
     }
 
     fun onEngineSnapshot(snapshot: HeadphoneSnapshot) {
-        if (!::mDevice.isInitialized || snapshot.deviceId.value !=
-            moe.chenxy.headphones.core.device.DeviceId.fromAddress(mDevice.address).value
+        val current = BluetoothProcessRuntimeHost.snapshot.value ?: return
+        if (current.generationId != snapshot.generationId ||
+            current.connection is SessionState.Idle && snapshot.connection !is SessionState.Idle
+        ) return
+        val failure = snapshot.connection as? SessionState.Failed
+        if (failure?.category == moe.chenxy.headphones.core.session.FailureCategory.UNSUPPORTED_DEVICE) return
+        pendingSelections.remove(snapshot.deviceId)?.let { selection ->
+            if (!::mDevice.isInitialized || !mDevice.address.equals(selection.device.address, ignoreCase = true)) {
+                if (::mDevice.isInitialized) mContext?.let { cancelPodsNotificationByMiuiBt(it, mDevice) }
+                presentationController.reset()
+                mShowedConnectedToast = false
+                lastKnownCaseBattery = 0
+                lastKnownCaseCharging = false
+            }
+            mDevice = selection.device
+            currentProfileGroupId = selection.profileGroupId
+            cachedDeviceName = selection.device.name.orEmpty()
+            isConnected = snapshot.connection !is SessionState.Idle
+        }
+        if (!isConnected || !::mDevice.isInitialized ||
+            snapshot.deviceId != DeviceId.fromAddress(mDevice.address)
         ) return
         val nextTopology = snapshot.profile?.topology?.name
         val nextCanCycleNoiseControl = snapshot.profile?.canWrite(FeatureId.NOISE_CONTROL) == true
-        val nextNoiseControlModes = snapshot.profile
-            ?.capability(FeatureId.NOISE_CONTROL)
-            ?.allowedValues
-            .orEmpty()
         val nextDeviceName = snapshot.profile?.model?.takeIf(String::isNotBlank) ?: cachedDeviceName
         currentTopology = nextTopology
         canCycleNoiseControl = nextCanCycleNoiseControl
-        availableNoiseControlModes = nextNoiseControlModes
         cachedDeviceName = nextDeviceName
         val notificationReady = snapshot.connection is SessionState.Ready
         if (notificationReady) {
             (mContext?.getSystemService("statusbar") as? StatusBarManager)
                 ?.setIconVisibility("wireless_headset", true)
-        }
-        snapshot.state.noiseControl.confirmed?.let { currentAnc = coreNoiseModeToStatus(it) }
-        snapshot.state.lowLatency.confirmed?.let {
-            if (currentGameMode != it) lastGameModeStatusUpdateMs = SystemClock.elapsedRealtime()
-            currentGameMode = it
         }
         (snapshot.connection as? SessionState.Failed)?.let { connection ->
             Log.e(TAG, "engine session failed: ${connection.detail.orEmpty()}")
@@ -279,7 +276,7 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
     }
 
     override fun onBatteryChanged(snapshot: HeadphoneSnapshot, allowConnectedPresentation: Boolean) {
-        handleBatteryChanged(snapshot.state.batteries, allowConnectedPresentation)
+        handleBatteryChanged(snapshot, allowConnectedPresentation)
     }
 
     override fun onWearingChanged(previous: HeadphoneState, current: HeadphoneState) {
@@ -297,7 +294,17 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
             readyGeneration = snapshot.generationId
             Log.d(TAG, "engine session ready generation=${snapshot.generationId}")
             RfcommLog.i(mContext, TAG, "session ready generation=${snapshot.generationId}")
-            if (autoGameModeEnabled) lifecycleScope.launch { enableGameModeOnConnect() }
+            if (autoGameModeEnabled) {
+                val target = BluetoothProcessRuntimeHost.commandTarget(snapshot)
+                lifecycleScope.launch {
+                    enableGameModeOnConnect(
+                        target = target,
+                        readReady = ::readySnapshot,
+                        execute = { BluetoothProcessRuntimeHost.execute(it, FeatureCommand.SetLowLatency(true)) },
+                        refresh = { BluetoothProcessRuntimeHost.refresh(it, setOf(FeatureId.LOW_LATENCY)) },
+                    )
+                }
+            }
         }
         maybeShowConnectedPopup(snapshot, enteringReady)
     }
@@ -311,6 +318,12 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
         }
 
     fun disconnectedPod(context: Context, device: BluetoothDevice) {
+        val id = DeviceId.fromAddress(device.address)
+        pendingSelections.remove(id)
+        if (BluetoothProcessRuntimeHost.snapshot.value?.deviceId != id) {
+            cancelPodsNotificationByMiuiBt(context, device)
+            return
+        }
         isConnected = false
         BluetoothProcessRuntimeHost.disconnectAsync(DisconnectCause.REQUESTED)
         (context.getSystemService("statusbar") as? StatusBarManager)
@@ -325,14 +338,11 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
         }
         mShowedConnectedToast = false
         currentWearStatus = WearStatus()
-        currentAnc = 1
-        currentGameMode = false
         lastKnownCaseBattery = 0
         lastKnownCaseCharging = false
         cachedDeviceName = ""
         currentTopology = null
         canCycleNoiseControl = false
-        availableNoiseControlModes = emptySet()
         currentProfileGroupId = null
         readyGeneration = -1L
         presentationController.reset()
@@ -344,7 +354,7 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
         device: BluetoothDevice,
         profileGroupId: Int? = null,
     ) {
-        if (isCurrentDevice(device)) {
+        if (isCurrentDevice(device) || DeviceId.fromAddress(device.address) in pendingSelections) {
             disconnectedPod(context, device)
         } else if (isCurrentProfileDevice(device, profileGroupId)) {
             // The LE Audio group can report each member separately. Keep the active group
@@ -362,14 +372,7 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
     private fun isCurrentProfileDevice(device: BluetoothDevice, profileGroupId: Int?): Boolean {
         if (!isConnected || !::mDevice.isInitialized) return false
         if (mDevice.address.equals(device.address, ignoreCase = true)) return true
-        if (
-            currentProfileGroupId != null &&
-            profileGroupId != null &&
-            currentProfileGroupId == profileGroupId
-        ) return true
-        val currentName = runCatching { mDevice.name ?: mDevice.alias }.getOrNull()?.trim()
-        val incomingName = runCatching { device.name ?: device.alias }.getOrNull()?.trim()
-        return !currentName.isNullOrEmpty() && currentName.equals(incomingName, ignoreCase = true)
+        return profileGroupId != null && currentProfileGroupId == profileGroupId
     }
 
     private fun clearConnectedNotification(connection: SessionState) {
@@ -409,6 +412,7 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
             putExtra("android.bluetooth.device.extra.DEVICE", mDevice)
             putExtra(ConnectedPopupContract.EXTRA_FORCE_MODULE_POPUP, true)
             putExtra(ConnectedPopupContract.EXTRA_CONNECTION_EDGE_POPUP, true)
+            putExtra(ConnectedPopupContract.EXTRA_EXPECTED_HOST, BluetoothProcessRuntimeHost.hostInstanceId)
             putExtra(ConnectedPopupContract.EXTRA_EXPECTED_GENERATION, candidate.generationId)
             putExtra(ConnectedPopupContract.EXTRA_EXPECTED_EMITTED_AT, snapshot.emittedAtMillis)
             putExtra(ConnectedPopupContract.EXTRA_EXPECTED_DEVICE_ID, candidate.deviceId)
@@ -437,51 +441,40 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
     fun isCurrentDevice(device: BluetoothDevice): Boolean =
         ::mDevice.isInitialized && mDevice.address == device.address && isConnected
 
-    private fun launchCommand(command: FeatureCommand, reason: String) {
+    private fun ownedSnapshot(intent: Intent): HeadphoneSnapshot? {
+        val target = HeadphoneCommandTarget.readFrom(intent)?.takeIf { it.isValid } ?: return null
+        return readySnapshot(target)
+    }
+
+    private fun readySnapshot(target: HeadphoneCommandTarget): HeadphoneSnapshot? =
+        BluetoothProcessRuntimeHost.snapshot.value?.takeIf {
+            it.connection is SessionState.Ready && BluetoothProcessRuntimeHost.commandTarget(it) == target
+        }
+
+    private fun HeadphoneCommandTarget.sessionTarget() = SessionTarget(DeviceId(deviceId), generationId)
+
+    private fun launchCommand(snapshot: HeadphoneSnapshot, command: FeatureCommand, reason: String) {
+        val target = BluetoothProcessRuntimeHost.commandTarget(snapshot)
         lifecycleScope.launch {
-            val result = BluetoothProcessRuntimeHost.execute(command)
-            if (!result.succeeded) {
-                Log.w(TAG, "$reason failed: ${result.failure} ${result.detail.orEmpty()}")
-            }
+            if (readySnapshot(target) == null) return@launch
+            val result = BluetoothProcessRuntimeHost.execute(target.sessionTarget(), command)
+            if (!result.succeeded) Log.w(TAG, "$reason failed: ${result.failure} ${result.detail.orEmpty()}")
         }
     }
 
-    private suspend fun enableGameModeOnConnect() {
-        delay(500)
-        repeat(3) { attempt ->
-            if (!isConnected) return
-            val started = SystemClock.elapsedRealtime()
-            val result = BluetoothProcessRuntimeHost.execute(FeatureCommand.SetLowLatency(true))
-            if (result.succeeded) return
-            BluetoothProcessRuntimeHost.refresh(setOf(FeatureId.LOW_LATENCY))
-            delay(if (attempt == 0) 700 else 1_500)
-            if (lastGameModeStatusUpdateMs >= started && currentGameMode) return
-        }
-    }
-
-    private fun cycleAnc() {
-        val cycle = if ("ADAPTIVE" in availableNoiseControlModes) {
-            listOf(2, 4, 3, 1)
-        } else {
-            listOf(2, 3, 1)
-        }
-        val currentIndex = cycle.indexOf(if (currentAnc in 5..8) 2 else currentAnc)
-        setANCMode(cycle[(currentIndex + 1).floorMod(cycle.size)])
-    }
-
-    private fun setANCMode(mode: Int) {
-        val domain = when (mode) {
-            1 -> CoreNoiseControlMode.OFF
-            2 -> CoreNoiseControlMode.NOISE_CANCELLATION
-            3 -> CoreNoiseControlMode.TRANSPARENCY
-            4 -> CoreNoiseControlMode.ADAPTIVE
-            5 -> CoreNoiseControlMode.NOISE_CANCELLATION_SMART
-            6 -> CoreNoiseControlMode.NOISE_CANCELLATION_LIGHT
-            7 -> CoreNoiseControlMode.NOISE_CANCELLATION_MEDIUM
-            8 -> CoreNoiseControlMode.NOISE_CANCELLATION_DEEP
-            else -> return
-        }
-        launchCommand(FeatureCommand.SetNoiseControl(domain), "anc control")
+    private fun cycleAnc(snapshot: HeadphoneSnapshot) {
+        val capability = snapshot.profile?.capability(FeatureId.NOISE_CONTROL) ?: return
+        if (snapshot.profile?.canWrite(FeatureId.NOISE_CONTROL) != true) return
+        val cycle = listOf(
+            CoreNoiseControlMode.NOISE_CANCELLATION, CoreNoiseControlMode.ADAPTIVE,
+            CoreNoiseControlMode.TRANSPARENCY, CoreNoiseControlMode.OFF,
+        ).filter { it.name in capability.allowedValues }
+        if (cycle.isEmpty()) return
+        val confirmed = snapshot.state.noiseControl.confirmed
+        val current = cycle.indexOf(confirmed).takeIf { it >= 0 }
+            ?: if (confirmed?.name?.startsWith("NOISE_CANCELLATION_") == true)
+                cycle.indexOf(CoreNoiseControlMode.NOISE_CANCELLATION) else -1
+        launchCommand(snapshot, FeatureCommand.SetNoiseControl(cycle[(current + 1) % cycle.size]), "anc control")
     }
 
     @OptIn(ExperimentalStdlibApi::class)
@@ -506,21 +499,8 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
         }
     }
 
-    private fun coreNoiseModeToStatus(mode: CoreNoiseControlMode): Int = when (mode) {
-        CoreNoiseControlMode.OFF -> 1
-        CoreNoiseControlMode.NOISE_CANCELLATION -> 2
-        CoreNoiseControlMode.TRANSPARENCY -> 3
-        CoreNoiseControlMode.ADAPTIVE -> 4
-        CoreNoiseControlMode.NOISE_CANCELLATION_SMART -> 5
-        CoreNoiseControlMode.NOISE_CANCELLATION_LIGHT -> 6
-        CoreNoiseControlMode.NOISE_CANCELLATION_MEDIUM -> 7
-        CoreNoiseControlMode.NOISE_CANCELLATION_DEEP -> 8
-    }
-
-    fun handleBatteryChanged(
-        result: Map<BatteryComponent, BatteryState>,
-        allowConnectedPresentation: Boolean = true,
-    ) {
+    private fun handleBatteryChanged(snapshot: HeadphoneSnapshot, allowConnectedPresentation: Boolean) {
+        val result = snapshot.state.batteries
         val leftState = result[BatteryComponent.LEFT] ?: result[BatteryComponent.SINGLE]
         val singleState = result[BatteryComponent.SINGLE]
         val rightState = result[BatteryComponent.RIGHT]
@@ -559,7 +539,9 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
             }
             mShowedConnectedToast = true
         }
-        MiuiStrongToastUtil.showPodsNotificationByMiuiBt(mContext!!, battery, mDevice)
+        MiuiStrongToastUtil.showPodsNotificationByMiuiBt(
+            mContext!!, battery, mDevice, BluetoothProcessRuntimeHost.commandTarget(snapshot),
+        )
         lastTempBatt = when {
             left.isConnected && right.isConnected -> minOf(left.battery, right.battery)
             left.isConnected -> left.battery
@@ -603,5 +585,23 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
         HyperOsBluetoothBatteryBridge.setBatteryLevel(context, mDevice, level)
     }
 
-    private fun Int.floorMod(divisor: Int): Int = ((this % divisor) + divisor) % divisor
+}
+
+
+internal suspend fun enableGameModeOnConnect(
+    target: HeadphoneCommandTarget,
+    readReady: (HeadphoneCommandTarget) -> HeadphoneSnapshot?,
+    execute: suspend (SessionTarget) -> moe.chenxy.headphones.core.operation.OperationResult,
+    refresh: suspend (SessionTarget) -> Unit,
+    wait: suspend (Long) -> Unit = { delay(it) },
+) {
+    val session = SessionTarget(DeviceId(target.deviceId), target.generationId)
+    wait(500)
+    repeat(3) { attempt ->
+        val snapshot = readReady(target) ?: return
+        if (snapshot.state.lowLatency.confirmed == true) return
+        if (execute(session).succeeded || readReady(target) == null) return
+        refresh(session)
+        if (attempt < 2) wait(if (attempt == 0) 700 else 1_500)
+    }
 }

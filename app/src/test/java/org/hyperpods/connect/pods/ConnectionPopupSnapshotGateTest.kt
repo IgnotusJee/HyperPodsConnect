@@ -6,6 +6,7 @@ import org.junit.Test
 
 class ConnectionPopupSnapshotGateTest {
     private val expected = HeadphonePresentationState(
+        hostInstanceId = "old-host",
         deviceId = "sony-group-1",
         generationId = 3,
         emittedAtMillis = 200,
@@ -46,6 +47,14 @@ class ConnectionPopupSnapshotGateTest {
         )
     }
 
+    @Test
+    fun `restarted host with reused generation cannot update popup`() {
+        assertEquals(
+            ConnectionPopupSnapshotDecision.DISMISS,
+            decide(expected.copy(hostInstanceId = "new-host"), currentlyShown = true),
+        )
+    }
+
     private fun decide(
         state: HeadphonePresentationState,
         currentlyShown: Boolean = false,
@@ -53,6 +62,7 @@ class ConnectionPopupSnapshotGateTest {
     ) = connectionPopupSnapshotDecision(
         connectionEdgePopup = true,
         currentlyShown = currentlyShown,
+        expectedHost = "old-host",
         expectedGeneration = 3,
         expectedEmittedAtMillis = 100,
         expectedDeviceId = "sony-group-1",

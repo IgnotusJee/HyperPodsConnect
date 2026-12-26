@@ -42,11 +42,14 @@ class GattOperationQueue(
     private val operationTimeoutMillis: Long,
 ) {
     private val operationMutex = Mutex()
-    private val callbacks = Channel<GattCallbackEvent>(Channel.UNLIMITED)
+    private val callbacks = Channel<GattCallbackEvent>(64)
     private val closed = AtomicBoolean(false)
 
-    fun offer(event: GattCallbackEvent) {
-        if (!closed.get()) callbacks.trySend(event)
+    /** Returns false only when a live queue cannot accept another callback. */
+    fun offer(event: GattCallbackEvent): Boolean {
+        if (event.generationId != generationId || closed.get()) return true
+        val result = callbacks.trySend(event)
+        return result.isSuccess || result.isClosed || closed.get()
     }
 
     suspend fun <T> execute(
@@ -125,7 +128,7 @@ class GattOperationQueue(
     }
 
     fun close() {
-        if (closed.compareAndSet(false, true)) callbacks.close()
+        if (closed.compareAndSet(false, true)) callbacks.cancel()
     }
 
     internal fun isClosed(): Boolean = closed.get()

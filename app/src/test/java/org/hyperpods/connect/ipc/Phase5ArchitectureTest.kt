@@ -178,7 +178,7 @@ class Phase5ArchitectureTest {
             dispatcher!!.contains("BluetoothLeAudio.ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED"),
         )
         assertTrue(
-            dispatcher.contains("HeadphoneSessionCoordinator.onBluetoothProfileDisconnected(context, device)"),
+            dispatcher.contains("HeadphoneSessionCoordinator.onBluetoothProfileDisconnected(context, device, leAudioGroupId(device))"),
         )
         assertTrue(adapter!!.contains("fun onBluetoothProfileDisconnected("))
         assertTrue(adapter.contains("cancelPodsNotificationByMiuiBt(context, device)"))
@@ -210,7 +210,8 @@ class Phase5ArchitectureTest {
         assertTrue(dispatcher.contains("it.name == \"getGroupId\""))
         assertTrue(adapter!!.contains("isCurrentProfileDevice(device, profileGroupId)"))
         assertTrue(adapter.contains("ignore duplicate connected profile member"))
-        assertTrue(adapter!!.contains("if (!profileConnected) delay(500)"))
+        assertFalse(adapter.contains("if (!profileConnected) delay(500)"))
+        assertTrue(adapter.contains("BluetoothProcessRuntimeHost.connectDevice(context, device, automatic)"))
         assertTrue(runtime!!.contains("DriverRegistry.canConnectFromProfile(it, candidate)"))
     }
 
@@ -231,7 +232,8 @@ class Phase5ArchitectureTest {
         assertTrue(upstream.contains("\"handleShowConnectedToast\""))
         assertTrue(upstream.contains("\"checkIfSetStopShowDialog\""))
         assertTrue(upstream.contains("official island Fast Connect wait bypassed"))
-        assertTrue(upstream.contains("state.supportsAddress(pendingOfficialIslandAddress)"))
+        assertTrue(upstream.contains("pendingOfficialIsland(device.address)"))
+        assertTrue(upstream.contains("pending.target != state.commandTarget()"))
         assertTrue(upstream.contains("HyperOsOfficialIslandConfig.presentationTypeId,"))
         assertTrue(upstream.contains("current.supportsAddress(state.address)"))
         assertTrue(projection!!.contains("!connected || deviceId == null || address.isNullOrBlank()"))
@@ -253,8 +255,8 @@ class Phase5ArchitectureTest {
         assertTrue(milink.contains("setObjectField(instance, \"deviceId\""))
         assertTrue(milink.contains("setObjectField(instance, \"powers\""))
         assertTrue(milink.contains("setObjectField(instance, \"audioEffectState\""))
-        assertTrue(milink.contains("if (!isExactSnapshotDevice(device)) return@hookBefore"))
-        assertTrue(milink.contains("state.deviceId == null || !state.supportsAddress(address)"))
+        assertTrue(milink.contains("if (!HyperOsHeadphoneAdapter.supports(device.address)) return@hookBefore"))
+        assertTrue(milink.contains("HyperOsHeadphoneAdapter.ownedState(args[0] as? String)"))
         assertTrue(milink.contains("if (openModuleHeadsetActivity(device))"))
         assertTrue(milink.contains("result = null"))
         assertTrue(milink.contains("getObjectField(owner, \"mContext\")"))

@@ -3,91 +3,97 @@ package org.hyperpods.connect.hook.milink
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.os.Bundle
-import org.hyperpods.connect.hook.Log
+import moe.chenxy.headphones.core.feature.FeatureId
+import moe.chenxy.headphones.core.feature.SpatialAudioMode
+import moe.chenxy.headphones.core.operation.FeatureCommand
+import org.hyperpods.connect.hook.HyperOsMethodContract
 import org.hyperpods.connect.hook.callMethod
 import org.hyperpods.connect.hook.getObjectField
+import org.hyperpods.connect.hook.resolveMethod
+import org.hyperpods.connect.integration.HyperOsHeadphoneAdapter
+import org.hyperpods.connect.integration.miLinkSpatialModeForBinary
 
-/** HyperOS 3 MiLink exposes spatial audio as one binary audio-effect switch. */
+/** MiLink exposes spatial audio as a binary audio-effect switch. */
 internal class MiLinkSpatialAudioHook(private val hook: MiLinkServiceHook) {
+    companion object {
+        const val PROFILE_CONTEXT = "com.miui.headset.runtime.ProfileContext"
+        val setters = listOf(
+            HyperOsMethodContract(
+                PROFILE_CONTEXT, "setAudioEffectState",
+                listOf(BluetoothDevice::class.java, String::class.java, Int::class.javaPrimitiveType!!),
+                Void.TYPE,
+            ),
+            HyperOsMethodContract(
+                PROFILE_CONTEXT, "setAudioEffectState",
+                listOf(String::class.java, Int::class.javaPrimitiveType!!),
+                Void.TYPE,
+            ),
+        )
+        val getter = HyperOsMethodContract(
+            PROFILE_CONTEXT, "getAudioSpatialEffectState",
+            listOf(BluetoothDevice::class.java), Int::class.javaPrimitiveType!!,
+        )
+    }
+
+    @Volatile
+    var writable = false
+        private set
+
+    fun resolveUiAvailability() {
+        writable = hook.resolveMethod(getter) != null && setters.any { hook.resolveMethod(it) != null }
+    }
+
     fun hookProfileSpatialAudio() {
-        hookProfileAudioEffectGetter()
-        hookProfileAudioEffectSetter()
-        hook.hookHeadsetInfoNoArg("getAudioEffectState") { hook.miLinkAudioEffectState() }
-        hook.hookHeadsetInfoNoArg("component10") { hook.miLinkAudioEffectState() }
+        writable = false
+        val method = checkNotNull(hook.resolveMethod(getter))
+        hook.hookAfter(method) {
+            val device = args[0] as? BluetoothDevice ?: return@hookAfter
+            val state = HyperOsHeadphoneAdapter.ownedState(device.address) ?: return@hookAfter
+            hook.cacheRuntimeOwner(PROFILE_CONTEXT, instance, state)
+            hook.captureRuntimeContext(instance)
+            result = hook.miLinkAudioEffectState(state)
+        }
+
+        val setter = setters.firstNotNullOfOrNull(hook::resolveMethod)
+        if (setter != null) {
+            hook.hookBefore(setter) {
+                val os4 = setter.parameterCount == 3
+                val deviceArg = if (os4) args[0] as? BluetoothDevice ?: return@hookBefore else null
+                val address = deviceArg?.address ?: args[0] as? String ?: return@hookBefore
+                val state = HyperOsHeadphoneAdapter.ownedState(address) ?: return@hookBefore
+                val target = state.commandTarget() ?: return@hookBefore
+                val value = args[if (os4) 2 else 1] as? Int ?: return@hookBefore
+                result = null
+                val mode = miLinkSpatialModeForBinary(value, state.feature(FeatureId.SPATIAL_AUDIO.name))
+                    ?: return@hookBefore
+                hook.cacheRuntimeOwner(PROFILE_CONTEXT, instance, state)
+                hook.captureRuntimeContext(instance)
+                val context = hook.context ?: return@hookBefore
+                HyperOsHeadphoneAdapter.execute(context, target, FeatureCommand.SetSpatialAudio(mode))
+                val device = deviceArg ?: runCatching {
+                    BluetoothAdapter.getDefaultAdapter()?.getRemoteDevice(address)
+                }.getOrNull()
+                if (device != null) hook.notifySpatialUiChanged(instance, device, if (mode == SpatialAudioMode.OFF) 0 else 1)
+            }
+            writable = true
+        }
+        hook.hookHeadsetInfoNoArg("getAudioEffectState", hook::miLinkAudioEffectState)
+        hook.hookHeadsetInfoNoArg("component10", hook::miLinkAudioEffectState)
     }
 
     fun hookCirculateHeadsetServiceInfo() {
-        runCatching {
-            hook.hookAfter(
-                hook.findMethod(
-                    "com.miui.circulate.api.service.CirculateServiceInfo",
-                    "setHeadsetId",
-                    String::class.java,
-                    Int::class.javaPrimitiveType!!,
-                ),
-            ) {
-                val headsetId = args[0] as? String ?: return@hookAfter
-                val address = getObjectField(instance, "deviceId") as? String ?: return@hookAfter
-                if (!hook.isCurrentSupportedAddress(address) &&
-                    address != hook.currentAddress &&
-                    headsetId != hook.hyperOsPresentationTypeId()
-                ) return@hookAfter
-                if (hook.spatialAudioPanelEnabled()) return@hookAfter
-                val serviceProperties = getObjectField(instance, "serviceProperties")
-                val bundle = callMethod(serviceProperties, "getAll") as? Bundle ?: return@hookAfter
-                bundle.putInt("headset_switch_state", 0)
-            }
-        }.onFailure {
-            Log.w(MiLinkServiceHook.TAG, "hook CirculateServiceInfo.setHeadsetId skipped: ${it.message}")
+        val method = hook.resolveMethod(HyperOsMethodContract(
+            "com.miui.circulate.api.service.CirculateServiceInfo", "setHeadsetId",
+            listOf(String::class.java, Int::class.javaPrimitiveType!!), Void.TYPE,
+        )) ?: return
+        hook.hookAfter(method) {
+            val address = getObjectField(instance, "deviceId") as? String ?: return@hookAfter
+            val state = HyperOsHeadphoneAdapter.ownedState(address) ?: return@hookAfter
+            if (hook.spatialAudioWritable(state)) return@hookAfter
+            val serviceProperties = getObjectField(instance, "serviceProperties")
+            val bundle = callMethod(serviceProperties, "getAll") as? Bundle ?: return@hookAfter
+            bundle.putInt("headset_switch_state", 0)
         }
     }
 
-    private fun hookProfileAudioEffectGetter() {
-        runCatching {
-            hook.hookAfter(
-                hook.findMethod(
-                    "com.miui.headset.runtime.ProfileContext",
-                    "getAudioSpatialEffectState",
-                    BluetoothDevice::class.java,
-                ),
-            ) {
-                val device = args[0] as? BluetoothDevice ?: return@hookAfter
-                if (!hook.isCurrentSupportedHeadset(device)) return@hookAfter
-                hook.lastProfileContext = instance
-                hook.captureRuntimeContext(instance)
-                result = hook.miLinkAudioEffectState()
-            }
-        }.onFailure {
-            Log.w(MiLinkServiceHook.TAG, "hook ProfileContext.getAudioSpatialEffectState skipped: ${it.message}")
-        }
-    }
-
-    private fun hookProfileAudioEffectSetter() {
-        runCatching {
-            hook.hookBefore(
-                hook.findMethod(
-                    "com.miui.headset.runtime.ProfileContext",
-                    "setAudioEffectState",
-                    String::class.java,
-                    Int::class.javaPrimitiveType!!,
-                ),
-            ) {
-                val address = args[0] as? String ?: return@hookBefore
-                if (!hook.isCurrentSupportedAddress(address)) return@hookBefore
-                val binaryState = args[1] as? Int ?: return@hookBefore
-                val domainMode = hook.spatialAudioFromMiLink(binaryState) ?: return@hookBefore
-                val device = runCatching {
-                    BluetoothAdapter.getDefaultAdapter()?.getRemoteDevice(address)
-                }.getOrNull()
-                hook.lastProfileContext = instance
-                hook.captureRuntimeContext(instance)
-                hook.updateSpatialAudioMode(domainMode)
-                hook.sendHeadphoneSpatialAudio(domainMode)
-                if (device != null) hook.notifySpatialUiChanged(instance, device, domainMode)
-                result = null
-            }
-        }.onFailure {
-            Log.w(MiLinkServiceHook.TAG, "hook ProfileContext.setAudioEffectState skipped: ${it.message}")
-        }
-    }
 }

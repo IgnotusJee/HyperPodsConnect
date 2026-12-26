@@ -8,6 +8,7 @@ enum class ConnectionPopupSnapshotDecision { WAIT, UPDATE, DISMISS }
 fun connectionPopupSnapshotDecision(
     connectionEdgePopup: Boolean,
     currentlyShown: Boolean,
+    expectedHost: String?,
     expectedGeneration: Long,
     expectedEmittedAtMillis: Long,
     expectedDeviceId: String?,
@@ -16,7 +17,8 @@ fun connectionPopupSnapshotDecision(
 ): ConnectionPopupSnapshotDecision {
     if (!connectionEdgePopup) return ConnectionPopupSnapshotDecision.UPDATE
     val matches =
-        state.connected &&
+        !expectedHost.isNullOrBlank() && state.hostInstanceId == expectedHost &&
+            state.connected &&
             state.generationId == expectedGeneration &&
             state.emittedAtMillis >= expectedEmittedAtMillis &&
             state.deviceId == expectedDeviceId &&
@@ -25,7 +27,7 @@ fun connectionPopupSnapshotDecision(
     if (!currentlyShown) return ConnectionPopupSnapshotDecision.WAIT
 
     val targetInvalidated =
-        !state.connected ||
+        !state.connected || state.hostInstanceId != expectedHost ||
             state.generationId != expectedGeneration ||
             state.deviceId != expectedDeviceId ||
             (

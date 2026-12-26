@@ -99,6 +99,8 @@ object PodImagePrefs {
     private const val PREF_KEY_EARPHONES = "earphone_prefs_json"
     private const val IMAGE_DIR = "pod_images"
 
+    private val metadataLock = Any()
+
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -129,15 +131,7 @@ object PodImagePrefs {
         name: String,
     ): List<EarphonePref> {
         if (address.isBlank()) return load(prefs)
-        val current = load(prefs)
-        val existing = current.firstOrNull { it.address.equals(address, ignoreCase = true) }
-        val updated = (existing ?: EarphonePref(address = address, name = name)).copy(
-            name = name.ifBlank { existing?.name.orEmpty() },
-            lastConnectedAt = System.currentTimeMillis(),
-        )
-        val normalized = listOf(updated) + current.filterNot { it.address.equals(address, ignoreCase = true) }
-        service?.getRemotePreferences(ConfigManager.PREFS_NAME)?.let { save(it, normalized) }
-        return save(prefs, normalized)
+        return updateMetadata(prefs, service, address, name) { it }
     }
 
     fun saveImages(
@@ -150,27 +144,19 @@ object PodImagePrefs {
         clearedImages: Set<PodImageResource> = emptySet(),
     ): List<EarphonePref> {
         if (address.isBlank()) return load(prefs)
-        val current = load(prefs)
-        val existing = current.firstOrNull { it.address.equals(address, ignoreCase = true) }
-        var updated = existing ?: EarphonePref(address = address, name = name)
-        val validatedSelections = selectedImages.mapNotNull { (resource, uri) ->
+        val validated = selectedImages.mapNotNull { (resource, uri) ->
             uri?.let { readAndValidateImage(context, it)?.let { payload -> resource to payload } }
         }.toMap()
-        if (validatedSelections.size != selectedImages.values.count { it != null }) return current
-        clearedImages.forEach { resource ->
-            updated = updated.withUserImagePath(resource, null)
+        if (validated.size != selectedImages.values.count { it != null }) return load(prefs)
+        val paths = copyValidatedImages(context, address, "user", validated) ?: return load(prefs)
+        return updateMetadata(prefs, service, address, name) { record ->
+            val cleared = clearedImages.fold(record) { updated, resource ->
+                updated.withUserImagePath(resource, null)
+            }
+            paths.entries.fold(cleared) { updated, (resource, path) ->
+                updated.withUserImagePath(resource, path)
+            }
         }
-        val copiedPaths = copyValidatedImages(context, address, "user", validatedSelections) ?: return current
-        copiedPaths.forEach { (resource, path) ->
-            updated = updated.withUserImagePath(resource, path)
-        }
-        updated = updated.copy(
-            name = name.ifBlank { updated.name },
-            lastConnectedAt = System.currentTimeMillis(),
-        )
-        val normalized = listOf(updated) + current.filterNot { it.address.equals(address, ignoreCase = true) }
-        service?.getRemotePreferences(ConfigManager.PREFS_NAME)?.let { save(it, normalized) }
-        return save(prefs, normalized)
     }
 
     fun saveImageBytes(
@@ -182,21 +168,13 @@ object PodImagePrefs {
         images: Map<PodImageResource, ByteArray>,
     ): List<EarphonePref> {
         if (address.isBlank()) return load(prefs)
-        val current = load(prefs)
-        val existing = current.firstOrNull { it.address.equals(address, ignoreCase = true) }
-        var updated = existing ?: EarphonePref(address = address, name = name)
-        val validated = validateImages(images) ?: return current
-        val copiedPaths = copyValidatedImages(context, address, "user", validated) ?: return current
-        copiedPaths.forEach { (resource, path) ->
-            updated = updated.withUserImagePath(resource, path)
+        val validated = validateImages(images) ?: return load(prefs)
+        val paths = copyValidatedImages(context, address, "user", validated) ?: return load(prefs)
+        return updateMetadata(prefs, service, address, name) { record ->
+            paths.entries.fold(record) { updated, (resource, path) ->
+                updated.withUserImagePath(resource, path)
+            }
         }
-        updated = updated.copy(
-            name = name.ifBlank { updated.name },
-            lastConnectedAt = System.currentTimeMillis(),
-        )
-        val normalized = listOf(updated) + current.filterNot { it.address.equals(address, ignoreCase = true) }
-        service?.getRemotePreferences(ConfigManager.PREFS_NAME)?.let { save(it, normalized) }
-        return save(prefs, normalized)
     }
 
     fun saveOfficialImages(
@@ -210,9 +188,7 @@ object PodImagePrefs {
         source: DeviceArtworkSource = DeviceArtworkSource.OFFICIAL_CDN,
     ): List<EarphonePref> {
         if (address.isBlank() || images.isEmpty()) return load(prefs)
-        val current = load(prefs)
-        val existing = current.firstOrNull { it.address.equals(address, ignoreCase = true) }
-        val validated = validateImages(images) ?: return current
+        val validated = validateImages(images) ?: return load(prefs)
         val descriptor = DeviceArtworkDescriptor(
             selector = selector,
             source = source,
@@ -220,24 +196,35 @@ object PodImagePrefs {
                 .sortedBy { it.resource.ordinal },
             resolvedAtMillis = System.currentTimeMillis(),
         )
-        if (
-            existing?.officialArtwork?.copy(resolvedAtMillis = descriptor.resolvedAtMillis) == descriptor &&
-            descriptor.assets.all { asset -> existing.officialImagePath(asset.resource)?.let(::File)?.isFile == true }
-        ) return current
-
-        val copiedPaths = copyValidatedImages(context, address, "official", validated) ?: return current
-        var updated = (existing ?: EarphonePref(address = address, name = name)).withoutOfficialImages()
-        copiedPaths.forEach { (resource, path) ->
-            updated = updated.withOfficialImagePath(resource, path)
+        val paths = copyValidatedImages(context, address, "official", validated) ?: return load(prefs)
+        return updateMetadata(prefs, service, address, name) { record ->
+            val existing = record.officialArtwork
+            if (existing?.copy(resolvedAtMillis = descriptor.resolvedAtMillis) == descriptor &&
+                paths.all { (resource, path) -> record.officialImagePath(resource) == path }
+            ) return@updateMetadata null
+            paths.entries.fold(record.withoutOfficialImages()) { updated, (resource, path) ->
+                updated.withOfficialImagePath(resource, path)
+            }.copy(officialArtwork = descriptor)
         }
-        updated = updated.copy(
-            name = name.ifBlank { updated.name },
-            officialArtwork = descriptor,
+    }
+
+    private fun updateMetadata(
+        prefs: SharedPreferences,
+        service: XposedService?,
+        address: String,
+        name: String,
+        update: (EarphonePref) -> EarphonePref?,
+    ): List<EarphonePref> = synchronized(metadataLock) {
+        val current = load(prefs)
+        val existing = current.firstOrNull { it.address.equals(address, ignoreCase = true) }
+        val record = update(existing ?: EarphonePref(address = address, name = name)) ?: return current
+        val updated = record.copy(
+            name = name.ifBlank { record.name },
             lastConnectedAt = System.currentTimeMillis(),
         )
         val normalized = listOf(updated) + current.filterNot { it.address.equals(address, ignoreCase = true) }
         service?.getRemotePreferences(ConfigManager.PREFS_NAME)?.let { save(it, normalized) }
-        return save(prefs, normalized)
+        save(prefs, normalized)
     }
 
     private fun save(prefs: SharedPreferences, earphones: List<EarphonePref>): List<EarphonePref> {
@@ -303,7 +290,6 @@ object PodImagePrefs {
         val dir = imageDir(context)
         val token = UUID.randomUUID().toString()
         val stagedFiles = mutableListOf<File>()
-        val publishedFiles = mutableListOf<File>()
         return runCatching {
             val targets = images.mapValues { (resource, image) ->
                 File(
@@ -321,14 +307,15 @@ object PodImagePrefs {
                     output.fd.sync()
                 }
                 check(validateForCache(staged.readBytes())?.sha256 == image.sha256)
-                check(staged.renameTo(target)) { "Unable to publish ${target.name}" }
+                if (!staged.renameTo(target)) {
+                    check(target.isFile) { "Unable to publish ${target.name}" }
+                    staged.delete()
+                }
                 stagedFiles -= staged
-                publishedFiles += target
             }
             targets.mapValues { it.value.absolutePath }
         }.getOrElse {
             stagedFiles.forEach(File::delete)
-            publishedFiles.forEach(File::delete)
             null
         }
     }

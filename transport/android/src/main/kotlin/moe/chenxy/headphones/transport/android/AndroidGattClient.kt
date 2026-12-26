@@ -34,6 +34,10 @@ class AndroidGattClient(
     @Volatile
     private var generationId: Long = -1
 
+    private val handleLock = Any()
+    private var connecting = false
+    private var closed = false
+
     @Volatile
     private var gatt: BluetoothGatt? = null
 
@@ -145,28 +149,38 @@ class AndroidGattClient(
     @SuppressLint("MissingPermission", "NewApi")
     @Suppress("DEPRECATION")
     override fun connect(generationId: Long): GattStartResult {
-        if (gatt != null) return GattStartResult.Rejected(detail = "GATT client already connected")
-        this.generationId = generationId
-        wasBondedAtConnect = device.bondState == BluetoothDevice.BOND_BONDED
-        gatt = if (Build.VERSION.SDK_INT >= 37) {
-            val settings = BluetoothGattConnectionSettings.Builder()
-                .setAutoConnectEnabled(false)
-                .setTransport(BluetoothDevice.TRANSPORT_LE)
-                .build()
-            device.connectGatt(settings, appContext.mainExecutor, platformCallback)
-        } else {
-            device.connectGatt(
-                appContext,
-                false,
-                platformCallback,
-                BluetoothDevice.TRANSPORT_LE,
-            )
+        synchronized(handleLock) {
+            if (closed || connecting || gatt != null) {
+                return GattStartResult.Rejected(detail = "GATT client is closed or already connecting")
+            }
+            connecting = true
+            this.generationId = generationId
         }
-        return if (gatt != null) {
-            GattStartResult.Started
-        } else {
-            GattStartResult.Rejected(detail = "connectGatt returned null")
+        val handle = try {
+            wasBondedAtConnect = device.bondState == BluetoothDevice.BOND_BONDED
+            if (Build.VERSION.SDK_INT >= 37) {
+                val settings = BluetoothGattConnectionSettings.Builder()
+                    .setAutoConnectEnabled(false)
+                    .setTransport(BluetoothDevice.TRANSPORT_LE)
+                    .build()
+                device.connectGatt(settings, appContext.mainExecutor, platformCallback)
+            } else {
+                device.connectGatt(appContext, false, platformCallback, BluetoothDevice.TRANSPORT_LE)
+            }
+        } catch (failure: Throwable) {
+            synchronized(handleLock) { connecting = false }
+            throw failure
         }
+        val adopted = synchronized(handleLock) {
+            connecting = false
+            if (closed || handle == null) false else {
+                gatt = handle
+                true
+            }
+        }
+        if (adopted) return GattStartResult.Started
+        handle?.close()
+        return GattStartResult.Rejected(detail = if (handle == null) "connectGatt returned null" else "GATT client closed")
     }
 
     @SuppressLint("MissingPermission")
@@ -267,8 +281,10 @@ class AndroidGattClient(
 
     @SuppressLint("MissingPermission")
     override fun close() {
-        val old = gatt
-        gatt = null
+        val old = synchronized(handleLock) {
+            closed = true
+            gatt.also { gatt = null }
+        }
         old?.close()
     }
 

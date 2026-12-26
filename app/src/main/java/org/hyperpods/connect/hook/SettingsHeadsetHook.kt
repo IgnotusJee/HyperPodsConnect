@@ -26,11 +26,13 @@ import org.hyperpods.connect.ipc.sendIdentitySharedBroadcast
 import org.hyperpods.connect.integration.HyperOsHeadphoneAdapter
 import org.hyperpods.connect.integration.miuiAncLevel
 import org.hyperpods.connect.integration.toIntegrationState
+import org.hyperpods.connect.ui.state.HeadphoneUiState
 import org.hyperpods.connect.ui.state.HeadphoneUiStore
 import org.hyperpods.connect.utils.PodImageLoader
 import moe.chenxy.headphones.core.operation.FeatureCommand
-import org.hyperpods.connect.integration.HeadphoneBatteryPresentation
+import org.hyperpods.connect.integration.isTwsForHyperOs
 import org.hyperpods.connect.ipc.HeadphoneActionContract
+import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.integration.BatterySlotPresentation
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
@@ -44,11 +46,6 @@ object SettingsHeadsetHook : HookContext() {
     private var context: Context? = null
     private var receiverRegistered = false
     private val stateScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var currentAddress: String? = null
-    private var currentName: String? = null
-    private var currentBattery: HeadphoneBatteryPresentation = HeadphoneBatteryPresentation()
-    private var currentAnc = 1
-    private var currentTransparencyVocalEnhancement = false
     private var proxyCheckSupportCalls = 0
     private var proxySetCommonCommandCalls = 0
     private var proxyGetDeviceConfigCalls = 0
@@ -57,8 +54,13 @@ object SettingsHeadsetHook : HookContext() {
     private var refreshLoopStarted = false
     private val refreshRunnable = object : Runnable {
         override fun run() {
-            if (headsetFragments.keys.any { isSupportedFragment(it) }) {
-                requestBluetoothStatus("settings-periodic")
+            val state = HyperOsHeadphoneAdapter.state
+            val target = state.commandTarget()?.takeIf {
+                it.isValid && state.connected &&
+                    headsetFragments.keys.any { fragment -> state.supportsAddress(fragmentDevice(fragment)?.address) }
+            }
+            if (target != null) {
+                requestBluetoothStatus("settings-periodic", target)
                 refreshHandler.postDelayed(this, SETTINGS_REFRESH_INTERVAL_MS)
             } else {
                 refreshLoopStarted = false
@@ -182,7 +184,7 @@ object SettingsHeadsetHook : HookContext() {
     private fun hookActivityStringGetter(methodName: String, value: () -> String) {
         runCatching {
             hookAfter(findMethodByParamCount("com.android.settings.bluetooth.MiuiHeadsetActivity", methodName, 0)) {
-                val device = runCatching { getObjectField(instance, "mDevice") as? BluetoothDevice }.getOrNull()
+                val device = fragmentDevice(instance)
                 Log.d(TAG, "Activity.$methodName old=$result device=${device.describe()} isSupported=${isCurrentSupportedHeadset(device)}")
                 if (!isCurrentSupportedHeadset(device)) return@hookAfter
                 result = value()
@@ -222,7 +224,7 @@ object SettingsHeadsetHook : HookContext() {
                 val device = args[1] as? BluetoothDevice
                 val deviceId = args[2] as? String
                 Log.d(TAG, "isBleMmaConnect(Context) old=$result device=${device.describe()} deviceId=$deviceId service=${runCatching { callMethod(args[0], "getService") }.getOrNull()}")
-                if (deviceId == hyperOsPresentationTypeId() || isCurrentSupportedHeadset(device)) {
+                if (isCurrentSupportedHeadset(device)) {
                     result = true
                     Log.d(TAG, "isBleMmaConnect(Context) forced true")
                 }
@@ -237,7 +239,7 @@ object SettingsHeadsetHook : HookContext() {
                 val device = args[1] as? BluetoothDevice
                 val deviceId = args[2] as? String
                 Log.d(TAG, "isBleMmaConnect(Service) old=$result service=${args[0]} device=${device.describe()} deviceId=$deviceId")
-                if (deviceId == hyperOsPresentationTypeId() || isCurrentSupportedHeadset(device)) {
+                if (isCurrentSupportedHeadset(device)) {
                     result = true
                     Log.d(TAG, "isBleMmaConnect(Service) forced true")
                 }
@@ -248,8 +250,8 @@ object SettingsHeadsetHook : HookContext() {
     private fun hookServiceProxy() {
         val proxyClass = "com.android.bluetooth.ble.app.IMiuiHeadsetService\$Stub\$Proxy"
         hookProxyStringResult(proxyClass, "checkSupport", BluetoothDevice::class.java) { hyperOsSupportDescriptor() }
-        hookProxyStringArgResult(proxyClass, "getDeviceInfo", String::class.java) { hyperOsSupportDescriptor() }
-        hookProxyStringArgResult(proxyClass, "isSupportAudioSwitch", String::class.java) { "1" }
+        hookRequiredProxyAddressResult(proxyClass, "getDeviceInfo") { hyperOsSupportDescriptor() }
+        hookRequiredProxyAddressResult(proxyClass, "isSupportAudioSwitch") { "1" }
         hookProxyStringArgResult(proxyClass, "setCommonCommand", Int::class.java, String::class.java, BluetoothDevice::class.java) { commandArgs ->
             val command = commandArgs[0] as? Int
             if (command == 102) "0" else "1"
@@ -260,13 +262,13 @@ object SettingsHeadsetHook : HookContext() {
         hookProxyBooleanStringResult(proxyClass, "isMiTWS") { HyperOsHeadphoneAdapter.isTwsDevice() }
         hookProxyBooleanStringResult(proxyClass, "checkIsMiTWS") { HyperOsHeadphoneAdapter.isTwsDevice() }
         hookProxyBooleanStringResult(proxyClass, "getRingFindState") { false }
-        hookProxyVoidDeviceCommand(proxyClass, "changeAncMode", Int::class.java, BluetoothDevice::class.java) { commandArgs ->
+        hookProxyVoidDeviceCommand(proxyClass, "changeAncMode", Int::class.java, BluetoothDevice::class.java) { commandArgs, _ ->
             val miMode = commandArgs[0] as? Int ?: return@hookProxyVoidDeviceCommand null
             noiseControlFromSettings(miMode)
         }
-        hookProxyVoidDeviceCommand(proxyClass, "changeAncLevel", String::class.java, BluetoothDevice::class.java) { commandArgs ->
+        hookProxyVoidDeviceCommand(proxyClass, "changeAncLevel", String::class.java, BluetoothDevice::class.java) { commandArgs, target ->
             val level = commandArgs[0] as? String ?: return@hookProxyVoidDeviceCommand null
-            noiseControlFromLevelCommand(level)
+            noiseControlFromLevelCommand(level, target)
         }
     }
 
@@ -282,6 +284,13 @@ object SettingsHeadsetHook : HookContext() {
                 Log.d(TAG, "$methodName proxy forced result=${this.result} address=${device?.address}")
             }
         }.onFailure { Log.w(TAG, "hook proxy $methodName skipped", it) }
+    }
+
+    private fun hookRequiredProxyAddressResult(className: String, method: String, value: () -> String) {
+        hookBefore(findMethod(className, method, String::class.java)) {
+            val address = args[0] as? String ?: return@hookBefore
+            if (isCurrentSupportedAddress(address)) result = value()
+        }
     }
 
     private fun hookProxyStringArgResult(className: String, methodName: String, vararg parameterTypes: Class<*>, result: (List<Any?>) -> String) {
@@ -312,15 +321,14 @@ object SettingsHeadsetHook : HookContext() {
         }.onFailure { Log.w(TAG, "hook proxy $methodName skipped", it) }
     }
 
-    private fun hookProxyVoidDeviceCommand(className: String, methodName: String, vararg parameterTypes: Class<*>, mode: (List<Any?>) -> Int?) {
+    private fun hookProxyVoidDeviceCommand(className: String, methodName: String, vararg parameterTypes: Class<*>, mode: (List<Any?>, HeadphoneCommandTarget) -> Int?) {
         runCatching {
             hookBefore(findMethod(className, methodName, *parameterTypes)) {
                 val device = args.firstOrNull { it is BluetoothDevice } as? BluetoothDevice
                 Log.d(TAG, "$methodName proxy command args=${args.describeArgs()} device=${device.describe()} isSupported=${isCurrentSupportedHeadset(device)}")
-                if (!isCurrentSupportedHeadset(device)) return@hookBefore
-                val domainMode = mode(args) ?: return@hookBefore
-                currentAnc = domainMode
-                sendHeadphoneAnc(domainMode)
+                val target = HyperOsHeadphoneAdapter.ownedState(device?.address)?.commandTarget() ?: return@hookBefore
+                val domainMode = mode(args, target) ?: return@hookBefore
+                sendHeadphoneAnc(domainMode, target)
                 this.result = null
                 Log.d(TAG, "$methodName proxy command handled address=${device?.address} domainMode=$domainMode")
             }
@@ -361,10 +369,11 @@ object SettingsHeadsetHook : HookContext() {
                 val device = args[0] as? BluetoothDevice ?: return@hookConstructorAfter
                 val ctx = args[1] as? Context
                 registerStatusReceiver(ctx)
-                Log.d(TAG, "Battery.<init> device=${device.describe()} isSupported=${isCurrentSupportedHeadset(device)} ctx=$ctx currentBattery=${settingsBatteryString()}")
-                if (!isCurrentSupportedHeadset(device)) return@hookConstructorAfter
+                Log.d(TAG, "Battery.<init> device=${device.describe()} isSupported=${isCurrentSupportedHeadset(device)} ctx=$ctx")
+                val target = HyperOsHeadphoneAdapter.ownedState(device.address)?.commandTarget()
+                    ?: return@hookConstructorAfter
                 batteryViews[instance ?: return@hookConstructorAfter] = device
-                requestBluetoothStatus("battery-init")
+                requestBluetoothStatus("battery-init", target)
                 updateBatteryView(instance)
                 Log.d(TAG, "MiuiHeadsetBattery registered address=${device.address}")
             }
@@ -373,7 +382,7 @@ object SettingsHeadsetHook : HookContext() {
         runCatching {
             hookBefore(findMethod("com.android.settings.bluetooth.tws.MiuiHeadsetBattery", "onBatteryChanged", String::class.java)) {
                 val device = batteryViews[instance]
-                Log.d(TAG, "Battery.onBatteryChanged(String) original=${args[0]} mappedDevice=${device.describe()} isSupported=${isCurrentSupportedHeadset(device)} forced=${settingsBatteryString()}")
+                Log.d(TAG, "Battery.onBatteryChanged(String) original=${args[0]} mappedDevice=${device.describe()} isSupported=${isCurrentSupportedHeadset(device)}")
                 if (!isCurrentSupportedHeadset(device)) return@hookBefore
                 result = null
                 updateBatteryView(instance)
@@ -386,11 +395,11 @@ object SettingsHeadsetHook : HookContext() {
             hookAfter(findMethodByParamCount("com.android.settings.bluetooth.MiuiHeadsetFragment", "onCreateView", 3)) {
                 registerStatusReceiver(runCatching { getObjectField(instance, "mActivity") as? Context }.getOrNull())
                 Log.d(TAG, "Fragment.onCreateView after ${fragmentDebug(instance)} isSupported=${isSupportedFragment(instance)}")
-                if (!isSupportedFragment(instance)) return@hookAfter
+                val target = HyperOsHeadphoneAdapter.ownedState(fragmentDevice(instance)?.address)?.commandTarget()
+                    ?: return@hookAfter
                 instance?.let { headsetFragments[it] = true }
-                requestBluetoothStatus("fragment-create")
+                requestBluetoothStatus("fragment-create", target)
                 startPeriodicRefresh()
-                updateBatteryTopology(instance)
                 injectFragmentStatus(instance)
             }
         }.onFailure { Log.w(TAG, "hook MiuiHeadsetFragment.onCreateView skipped", it) }
@@ -398,11 +407,11 @@ object SettingsHeadsetHook : HookContext() {
         runCatching {
             hookAfter(findMethodByParamCount("com.android.settings.bluetooth.MiuiHeadsetFragment", "onServiceConnected", 0)) {
                 Log.d(TAG, "Fragment.onServiceConnected after ${fragmentDebug(instance)} isSupported=${isSupportedFragment(instance)}")
-                if (!isSupportedFragment(instance)) return@hookAfter
+                val target = HyperOsHeadphoneAdapter.ownedState(fragmentDevice(instance)?.address)?.commandTarget()
+                    ?: return@hookAfter
                 instance?.let { headsetFragments[it] = true }
-                requestBluetoothStatus("service-connected")
+                requestBluetoothStatus("service-connected", target)
                 startPeriodicRefresh()
-                updateBatteryTopology(instance)
                 injectFragmentStatus(instance)
             }
         }.onFailure { Log.w(TAG, "hook MiuiHeadsetFragment.onServiceConnected skipped", it) }
@@ -431,26 +440,25 @@ object SettingsHeadsetHook : HookContext() {
             }
         }.onFailure { Log.w(TAG, "hook MiuiHeadsetFragment.handleConnectMmaFailed skipped", it) }
 
-        hookFragmentAncCommand("updateAncMode", Int::class.javaPrimitiveType!!, Boolean::class.javaPrimitiveType!!) { commandArgs ->
+        hookFragmentAncCommand("updateAncMode", Int::class.javaPrimitiveType!!, Boolean::class.javaPrimitiveType!!) { commandArgs, _ ->
             noiseControlFromSettings(commandArgs[0] as? Int ?: 0)
         }
-        hookFragmentAncCommand("updateAncLevel", String::class.java, Boolean::class.javaPrimitiveType!!) { commandArgs ->
+        hookFragmentAncCommand("updateAncLevel", String::class.java, Boolean::class.javaPrimitiveType!!) { commandArgs, target ->
             val level = commandArgs[0] as? String ?: ""
-            noiseControlFromLevelCommand(level)
+            noiseControlFromLevelCommand(level, target)
         }
     }
 
-    private fun hookFragmentAncCommand(methodName: String, vararg parameterTypes: Class<*>, mode: (List<Any?>) -> Int?) {
+    private fun hookFragmentAncCommand(methodName: String, vararg parameterTypes: Class<*>, mode: (List<Any?>, HeadphoneCommandTarget) -> Int?) {
         runCatching {
             hookBefore(findMethod("com.android.settings.bluetooth.MiuiHeadsetFragment", methodName, *parameterTypes)) {
                 Log.d(TAG, "MiuiHeadsetFragment.$methodName before args=${args.describeArgs()} ${fragmentDebug(instance)} isSupported=${isSupportedFragment(instance)}")
-                if (!isSupportedFragment(instance)) return@hookBefore
+                val device = fragmentDevice(instance)
+                val target = HyperOsHeadphoneAdapter.ownedState(device?.address)?.commandTarget() ?: return@hookBefore
                 val updateDevice = args.getOrNull(1) as? Boolean ?: true
                 if (!updateDevice) return@hookBefore
-                val domainMode = mode(args) ?: return@hookBefore
-                currentAnc = domainMode
-                sendHeadphoneAnc(domainMode)
-                runCatching { callMethod(instance, "updateAncUi", settingsAncLevel(), false) }
+                val domainMode = mode(args, target) ?: return@hookBefore
+                sendHeadphoneAnc(domainMode, target)
                 injectFragmentStatus(instance)
                 result = null
                 Log.d(TAG, "MiuiHeadsetFragment.$methodName handled domainMode=$domainMode")
@@ -474,24 +482,11 @@ object SettingsHeadsetHook : HookContext() {
             }
         }, filter, Context.RECEIVER_EXPORTED)
         stateScope.launch {
-            HeadphoneUiStore.state.collect { state ->
-                val projected = state.toIntegrationState()
-                currentAddress = projected.address ?: currentAddress
-                currentName = projected.name ?: currentName
-                projected.battery?.let { currentBattery = it }
-                projected.anc?.let { currentAnc = it }
-                projected.transparencyVocalEnhancement?.let {
-                    currentTransparencyVocalEnhancement = it
-                }
+            HeadphoneUiStore.state.collect {
                 refreshHandler.post {
                     updateBatteryViews()
                     updateFragments()
                 }
-                Log.d(
-                    TAG,
-                    "snapshot generation=${state.generationId} address=$currentAddress " +
-                        "anc=$currentAnc battery=${settingsBatteryString()}",
-                )
             }
         }
         receiverRegistered = true
@@ -500,13 +495,13 @@ object SettingsHeadsetHook : HookContext() {
         Log.d(TAG, "registered status receiver context=$context")
     }
 
-    private fun requestBluetoothStatus(reason: String) {
+    private fun requestBluetoothStatus(reason: String, target: HeadphoneCommandTarget? = null) {
         val ctx = context ?: return
         ctx.sendIdentitySharedBroadcast(Intent(HeadphoneActionContract.ACTION_HEADPHONE_UI_INIT).apply {
             setPackage("com.android.bluetooth")
             addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
         })
-        HyperOsHeadphoneAdapter.execute(ctx, FeatureCommand.RefreshAll)
+        target?.let { HyperOsHeadphoneAdapter.execute(ctx, it, FeatureCommand.RefreshAll) }
         Log.d(TAG, "requested bluetooth status reason=$reason")
     }
 
@@ -526,40 +521,38 @@ object SettingsHeadsetHook : HookContext() {
     }
 
     private fun updateBatteryView(view: Any?) {
-        val values = settingsBatteryValues()
+        val device = batteryViews[view] ?: return
+        val state = HyperOsHeadphoneAdapter.ownedState(device.address) ?: return
+        val values = settingsBatteryValues(state)
         callMethod(view, "onBatteryChanged", values[0], values[1], values[2])
         Log.d(TAG, "Battery.onBatteryChanged(int,int,int) forced=${values.joinToString(",")}")
     }
 
     private fun updateFragments() {
-        headsetFragments.keys.toList().forEach { fragment ->
-            if (isSupportedFragment(fragment)) {
-                injectFragmentStatus(fragment)
-            }
-        }
+        headsetFragments.keys.toList().forEach(::injectFragmentStatus)
     }
 
-    private fun injectFragmentStatus(fragment: Any?) {
+    internal fun injectFragmentStatus(fragment: Any?) {
+        val address = fragmentDevice(fragment)?.address ?: return
+        val state = HyperOsHeadphoneAdapter.ownedState(address) ?: return
         runCatching {
-            updateBatteryTopology(fragment)
-            val payload = "${settingsAncMode()}|0100;0101;0102;0103;0200;0201|${settingsBatteryString()}|00"
-            Log.d(TAG, "injectFragmentStatus payload=$payload ${fragmentDebug(fragment)}")
-            callMethod(fragment, "updateAtUiInfo", payload)
-            callMethod(fragment, "updateAncUi", settingsAncLevel(), false)
-            val device = runCatching { getObjectField(fragment, "mDevice") as? BluetoothDevice }.getOrNull()
-            val address = device?.address
-            if (address != null) {
-                val refreshPayload = settingsRefreshPayload()
-                Log.d(TAG, "injectFragmentStatus refreshPayload=$refreshPayload address=$address")
-                callMethod(fragment, "refreshStatus", address, refreshPayload)
+            updateBatteryTopology(fragment, state)
+            val values = settingsBatteryValues(state)
+            val ancMode = when (state.toIntegrationState().anc) {
+                2, 5, 6, 7, 8 -> "1"
+                3 -> "2"
+                else -> "0"
             }
-            Log.d(TAG, "fragment status injected anc=$currentAnc battery=${settingsBatteryString()}")
+            callMethod(fragment, "updateAtUiInfo", "$ancMode|0100;0101;0102;0103;0200;0201|${values.joinToString(",")}|00")
+            val refreshPayload = HyperOsHeadphoneAdapter.miuiRefreshPayload(state, fromBluetooth = false)
+            callMethod(fragment, "updateAncUi", state.miuiAncLevel(), false)
+            callMethod(fragment, "refreshStatus", address, refreshPayload)
         }.onFailure { Log.w(TAG, "inject fragment status failed", it) }
     }
 
     /** Collapse Xiaomi's fixed left/right/case row for any capability-reported single battery. */
-    private fun updateBatteryTopology(fragment: Any?) {
-        if (HyperOsHeadphoneAdapter.isTwsDevice()) return
+    private fun updateBatteryTopology(fragment: Any?, state: HeadphoneUiState) {
+        if (state.isTwsForHyperOs()) return
         val root = runCatching { getObjectField(fragment, "mRootView") as? View }.getOrNull() ?: return
         val resources = root.resources
         fun view(idName: String): View? {
@@ -579,24 +572,14 @@ object SettingsHeadsetHook : HookContext() {
         Log.d(TAG, "single-device battery topology applied")
     }
 
-    private fun isSupportedFragment(fragment: Any?): Boolean {
-        val device = runCatching { getObjectField(fragment, "mDevice") as? BluetoothDevice }.getOrNull()
-        val deviceId = runCatching { getObjectField(fragment, "mDeviceId") as? String }.getOrNull()
-        val support = runCatching { getObjectField(fragment, "mSupport") as? String }.getOrNull()
-        val hyperOsPresentationTypeId = hyperOsPresentationTypeId()
-        return isCurrentSupportedHeadset(device) || deviceId == hyperOsPresentationTypeId || support?.startsWith(hyperOsPresentationTypeId) == true
-    }
+    private fun fragmentDevice(fragment: Any?): BluetoothDevice? =
+        runCatching { getObjectField(fragment, "mDevice") as? BluetoothDevice }.getOrNull()
 
-    private fun isCurrentSupportedHeadset(device: BluetoothDevice?): Boolean {
-        if (device == null) return false
-        val address = runCatching { device.address }.getOrNull()
-        val result = HyperOsHeadphoneAdapter.supports(address)
-        if (result && address != null) {
-            currentAddress = address
-            currentName = HyperOsHeadphoneAdapter.state.title
-        }
-        return result
-    }
+    private fun isSupportedFragment(fragment: Any?): Boolean =
+        isCurrentSupportedHeadset(fragmentDevice(fragment))
+
+    private fun isCurrentSupportedHeadset(device: BluetoothDevice?): Boolean =
+        HyperOsHeadphoneAdapter.supports(device?.address)
 
     private fun BluetoothDevice?.describe(): String {
         if (this == null) return "null"
@@ -633,60 +616,15 @@ object SettingsHeadsetHook : HookContext() {
         return HyperOsHeadphoneAdapter.supports(address)
     }
 
-    private fun settingsBatteryString(): String {
-        return settingsBatteryValues().joinToString(",")
-    }
-
-    private fun settingsBatteryValues(): List<Int> {
-        return listOf(
-            batteryValue(currentBattery.left),
-            batteryValue(currentBattery.right),
-            batteryValue(currentBattery.case)
-        )
+    private fun settingsBatteryValues(state: HeadphoneUiState): List<Int> {
+        val battery = state.toIntegrationState().battery
+        return listOf(batteryValue(battery?.left), batteryValue(battery?.right), batteryValue(battery?.case))
     }
 
     private fun batteryValue(params: BatterySlotPresentation?): Int {
         if (params?.isConnected != true) return 255
         val value = params.battery.coerceIn(0, 100)
         return if (params.isCharging) value or 128 else value
-    }
-
-    private fun settingsAncMode(): String {
-        return when (currentAnc) {
-            2, 5, 6, 7, 8 -> "1"
-            3 -> "2"
-            else -> "0"
-        }
-    }
-
-    private fun settingsAncLevel(): String {
-        val noise = when (currentAnc) {
-            2 -> "NOISE_CANCELLATION"
-            3 -> "TRANSPARENCY"
-            5 -> "NOISE_CANCELLATION_SMART"
-            6 -> "NOISE_CANCELLATION_LIGHT"
-            7 -> "NOISE_CANCELLATION_MEDIUM"
-            8 -> "NOISE_CANCELLATION_DEEP"
-            else -> "OFF"
-        }
-        return miuiAncLevel(noise, currentTransparencyVocalEnhancement)
-    }
-
-    private fun settingsRefreshPayload(): String {
-        val battery = settingsBatteryString().split(",")
-        val left = battery.getOrNull(0).orEmpty()
-        val right = battery.getOrNull(1).orEmpty()
-        val box = battery.getOrNull(2).orEmpty()
-        val values = MutableList(16) { "" }
-        values[0] = left
-        values[1] = right
-        values[2] = box
-        values[7] = settingsAncLevel()
-        values[8] = "false"
-        values[11] = "00"
-        values[13] = "00"
-        values[14] = "00"
-        return values.joinToString(",")
     }
 
     private fun noiseControlFromSettings(mode: Int): Int {
@@ -710,38 +648,37 @@ object SettingsHeadsetHook : HookContext() {
         }
     }
 
-    private fun sendHeadphoneTransparencyVocalEnhancementFromLevel(level: String) {
+    private fun sendHeadphoneTransparencyVocalEnhancementFromLevel(level: String, target: HeadphoneCommandTarget) {
         when {
-            level.startsWith("0201") -> sendHeadphoneTransparencyVocalEnhancement(true)
-            level.startsWith("0200") -> sendHeadphoneTransparencyVocalEnhancement(false)
+            level.startsWith("0201") -> sendHeadphoneTransparencyVocalEnhancement(true, target)
+            level.startsWith("0200") -> sendHeadphoneTransparencyVocalEnhancement(false, target)
         }
     }
 
-    private fun noiseControlFromLevelCommand(level: String): Int? {
+    private fun noiseControlFromLevelCommand(level: String, target: HeadphoneCommandTarget): Int? {
         if (level.startsWith("02")) {
-            currentAnc = 3
-            sendHeadphoneTransparencyVocalEnhancementFromLevel(level)
+            sendHeadphoneTransparencyVocalEnhancementFromLevel(level, target)
             return null
         }
         return noiseControlFromLevel(level)
     }
 
-    private fun sendHeadphoneAnc(mode: Int) {
+    private fun sendHeadphoneAnc(mode: Int, target: HeadphoneCommandTarget) {
         val ctx = context ?: run {
             Log.w(TAG, "sendHeadphoneAnc skipped: context is null mode=$mode")
             return
         }
-        HyperOsHeadphoneAdapter.setNoiseControl(ctx, mode)
+        HyperOsHeadphoneAdapter.setNoiseControl(ctx, target, mode)
     }
 
-    private fun sendHeadphoneTransparencyVocalEnhancement(enabled: Boolean) {
+    private fun sendHeadphoneTransparencyVocalEnhancement(enabled: Boolean, target: HeadphoneCommandTarget) {
         val ctx = context ?: run {
             Log.w(TAG, "sendHeadphoneTransparencyVocalEnhancement skipped: context is null enabled=$enabled")
             return
         }
-        currentTransparencyVocalEnhancement = enabled
         HyperOsHeadphoneAdapter.execute(
             ctx,
+            target,
             FeatureCommand.SetTransparencyVocalEnhancement(enabled),
         )
         Log.d(TAG, "sendHeadphoneTransparencyVocalEnhancement broadcast sent enabled=$enabled")

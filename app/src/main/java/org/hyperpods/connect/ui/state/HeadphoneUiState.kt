@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.hyperpods.connect.ipc.BatteryPayload
 import org.hyperpods.connect.ipc.CapabilityPayload
 import org.hyperpods.connect.ipc.FeatureValuePayload
+import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.ipc.HeadphoneSnapshotPayload
 import org.hyperpods.connect.ipc.IpcConnectionState
 import org.hyperpods.connect.ipc.OperationPayload
@@ -79,6 +80,13 @@ data class HeadphoneUiState(
     val connected: Boolean get() = connection == UiConnectionState.CONNECTED
     val batteryDisplayTopology: String?
         get() = if ("SINGLE" in batteries) "SINGLE_BATTERY" else topology
+
+    fun commandTarget(): HeadphoneCommandTarget? {
+        val host = hostInstanceId?.takeIf(String::isNotBlank) ?: return null
+        val device = deviceId?.takeIf(String::isNotBlank) ?: return null
+        if (generationId <= 0) return null
+        return HeadphoneCommandTarget(host, device, generationId, vendorId)
+    }
 
     fun feature(id: String): UiFeatureState? = features[id]?.takeIf(UiFeatureState::visible)
 

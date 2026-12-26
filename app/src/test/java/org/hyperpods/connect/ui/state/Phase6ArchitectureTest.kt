@@ -55,7 +55,6 @@ class Phase6ArchitectureTest {
     fun `HyperOS integrations use profile adapter without remembered OPPO addresses`() {
         val files = listOf(
             "src/main/java/org/hyperpods/connect/hook/BluetoothUpstreamHeadsetHook.kt",
-            "src/main/java/org/hyperpods/connect/hook/MiBluetoothToastHook.kt",
             "src/main/java/org/hyperpods/connect/hook/milink/MiLinkServiceHook.kt",
             "src/main/java/org/hyperpods/connect/hook/SettingsHeadsetHook.kt",
         )

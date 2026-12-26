@@ -71,7 +71,7 @@ class MiLinkDevicePresentationTest {
     }
 
     @Test
-    fun `MiLink binary spatial on prefers fixed then head tracking and never invents a mode`() {
+    fun `MiLink binary spatial on requires explicit fixed support`() {
         val fixedAndTracking = feature(
             id = FeatureId.SPATIAL_AUDIO.name,
             readable = true,
@@ -89,10 +89,7 @@ class MiLinkDevicePresentationTest {
             moe.chenxy.headphones.core.feature.SpatialAudioMode.FIXED,
             miLinkSpatialModeForBinary(1, fixedAndTracking),
         )
-        assertEquals(
-            moe.chenxy.headphones.core.feature.SpatialAudioMode.HEAD_TRACKING,
-            miLinkSpatialModeForBinary(1, trackingOnly),
-        )
+        assertEquals(null, miLinkSpatialModeForBinary(1, trackingOnly))
         assertEquals(
             moe.chenxy.headphones.core.feature.SpatialAudioMode.OFF,
             miLinkSpatialModeForBinary(0, fixedAndTracking),

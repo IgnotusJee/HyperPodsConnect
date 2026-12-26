@@ -4,6 +4,7 @@ package org.hyperpods.connect.pods
 object ConnectedPopupContract {
     const val EXTRA_FORCE_MODULE_POPUP = "org.hyperpods.connect.extra.FORCE_MODULE_POPUP"
     const val EXTRA_CONNECTION_EDGE_POPUP = "org.hyperpods.connect.extra.CONNECTION_EDGE_POPUP"
+    const val EXTRA_EXPECTED_HOST = "org.hyperpods.connect.extra.EXPECTED_HOST"
     const val EXTRA_EXPECTED_GENERATION = "org.hyperpods.connect.extra.EXPECTED_GENERATION"
     const val EXTRA_EXPECTED_EMITTED_AT = "org.hyperpods.connect.extra.EXPECTED_EMITTED_AT"
     const val EXTRA_EXPECTED_DEVICE_ID = "org.hyperpods.connect.extra.EXPECTED_DEVICE_ID"

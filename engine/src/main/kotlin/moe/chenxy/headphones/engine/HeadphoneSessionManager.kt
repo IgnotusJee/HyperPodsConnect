@@ -1,28 +1,32 @@
 package moe.chenxy.headphones.engine
 
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import moe.chenxy.headphones.core.device.DeviceCandidate
 import moe.chenxy.headphones.core.driver.DriverSessionContext
 import moe.chenxy.headphones.core.driver.HeadphoneSession
 import moe.chenxy.headphones.core.feature.FeatureId
-import moe.chenxy.headphones.core.feature.HeadphoneState
 import moe.chenxy.headphones.core.operation.FailureReason
 import moe.chenxy.headphones.core.operation.FeatureCommand
 import moe.chenxy.headphones.core.operation.OperationEvent
+import moe.chenxy.headphones.core.operation.OperationPhase
 import moe.chenxy.headphones.core.operation.OperationResult
 import moe.chenxy.headphones.core.operation.RequestId
 import moe.chenxy.headphones.core.session.DisconnectCause
@@ -30,13 +34,7 @@ import moe.chenxy.headphones.core.session.FailureCategory
 import moe.chenxy.headphones.core.session.SessionState
 import moe.chenxy.headphones.core.transport.TransportFactory
 
-/**
- * Owns driver selection and the sole active control session.
- *
- * Every session instance receives a manager generation. Collector callbacks are
- * gated by both generation and object identity, so a late state or operation
- * from a superseded connection cannot mutate the current snapshot.
- */
+/** Owns one reserved or active control session, including its retries and commands. */
 class HeadphoneSessionManager(
     private val driverRegistry: DriverRegistry,
     private val scope: CoroutineScope,
@@ -44,293 +42,311 @@ class HeadphoneSessionManager(
     private val clock: () -> Long = System::currentTimeMillis,
     private val delayForReconnect: suspend (Long) -> Unit = { delay(it) },
 ) : SessionRuntimeHost {
-    private val mutex = Mutex()
+    private val lock = Any()
     private val _snapshot = MutableStateFlow<HeadphoneSnapshot?>(null)
     override val snapshot: StateFlow<HeadphoneSnapshot?> = _snapshot.asStateFlow()
     private val _operations = MutableSharedFlow<OperationEvent>(extraBufferCapacity = 32)
     override val operations: Flow<OperationEvent> = _operations.asSharedFlow()
 
     private var generationCounter = 0L
-    private val transitionMutex = Mutex()
-    @Volatile
-    private var active: ActiveSession? = null
-    private var desired: DesiredConnection? = null
-    private var reconnectJob: Job? = null
+    private var selectionCounter = 0L
+    private var lastSelection = 0L
+    private var resolving = 0
+    private var active: Owner? = null
+    private var closing: Job? = null
 
-    override suspend fun connect(
-        candidate: DeviceCandidate,
-        transportFactory: TransportFactory,
-    ): Long = connectInternal(candidate, transportFactory, automatic = false)!!
+    override suspend fun connect(candidate: DeviceCandidate, transportFactory: TransportFactory): Long? =
+        connectInternal(candidate, transportFactory, automatic = false)
 
-    suspend fun autoConnect(
-        candidate: DeviceCandidate,
-        transportFactory: TransportFactory,
-    ): Long? = connectInternal(candidate, transportFactory, automatic = true)
+    suspend fun autoConnect(candidate: DeviceCandidate, transportFactory: TransportFactory): Long? =
+        connectInternal(candidate, transportFactory, automatic = true)
 
     private suspend fun connectInternal(
         candidate: DeviceCandidate,
         transportFactory: TransportFactory,
         automatic: Boolean,
     ): Long? {
-        val automaticMatch = if (automatic) {
-            driverRegistry.resolve(candidate)?.takeIf(DriverRegistry::canAutoConnect)
-                ?: return null
-        } else {
-            null
+        // Inspection can block. Track its position without disturbing the current
+        // owner until a supported selection is known.
+        val selection = synchronized(lock) {
+            resolving++
+            ++selectionCounter
         }
-        val duplicate = mutex.withLock {
+        val match = try {
+            driverRegistry.resolve(candidate)?.takeIf { !automatic || DriverRegistry.canAutoConnect(it) }
+        } finally {
+            synchronized(lock) { resolving-- }
+        }
+        val owner = synchronized(lock) {
+            if (selection < lastSelection) return null
             val current = active
-            if (
-                current != null &&
-                current.candidate.identity.id == candidate.identity.id &&
-                current.session.connection.value !is SessionState.Failed
+            val deviceId = candidate.identity.id
+            if (match == null) {
+                if (!automatic && current == null && resolving == 0 && closing?.isCompleted != false) {
+                    val generation = ++generationCounter
+                    _snapshot.value = HeadphoneSnapshot(
+                        deviceId = deviceId,
+                        generationId = generation,
+                        connection = SessionState.Failed(
+                            deviceId, generation, FailureCategory.UNSUPPORTED_DEVICE,
+                            DisconnectCause.PROTOCOL_ERROR, "no driver matched candidate",
+                        ),
+                        emittedAtMillis = clock(),
+                    )
+                }
+                return null
+            }
+            lastSelection = selection
+            if (current != null && current.deviceId == deviceId &&
+                current.session?.connection?.value !is SessionState.Failed &&
+                _snapshot.value?.connection !is SessionState.Failed
             ) {
-                desired = DesiredConnection(candidate, transportFactory)
-                current.generation
-            } else {
-                desired = DesiredConnection(candidate, transportFactory)
+                return current.generation
+            }
+            reserve(candidate, transportFactory, match, attempt = 0)
+        }
+        owner.opening.join()
+        return owner.generation
+    }
+
+    // Called under lock. The lazy opening job cannot run until the reservation is published.
+    private fun reserve(
+        candidate: DeviceCandidate,
+        factory: TransportFactory,
+        match: DriverMatch,
+        attempt: Int,
+    ): Owner {
+        retire(DisconnectCause.SUPERSEDED)
+        val precedingClose = closing
+        val owner = Owner(candidate, factory, match, ++generationCounter, attempt)
+        owner.opening = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                open(owner, precedingClose)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                synchronized(lock) {
+                    if (active !== owner) return@launch
+                    setConnection(owner, SessionState.Failed(
+                        owner.deviceId, owner.generation, FailureCategory.INTERNAL,
+                        DisconnectCause.PROTOCOL_ERROR, error.message,
+                    ))
+                }?.start()
+            }
+        }
+        active = owner
+        _snapshot.value = HeadphoneSnapshot(
+            deviceId = owner.deviceId,
+            generationId = owner.generation,
+            connection = SessionState.Detecting(owner.deviceId, owner.generation),
+            emittedAtMillis = clock(),
+        )
+        return owner
+    }
+
+    private suspend fun open(owner: Owner, precedingClose: Job?) {
+        precedingClose?.join()
+        if (!isCurrent(owner)) return
+        val session = owner.match.provider.createSession(DriverSessionContext(owner.candidate, owner.factory))
+        val retiredCause = synchronized(lock) {
+            if (active !== owner) owner.retiredCause else {
+                owner.session = session
+                attachCollectors(owner, session)
                 null
             }
         }
-        if (duplicate != null) return duplicate
-        cancelReconnect()
-        return startSession(
-            candidate,
-            transportFactory,
-            reconnectAttempt = 0,
-            resolvedMatch = automaticMatch,
-        )
+        if (retiredCause != null) {
+            withContext(NonCancellable) { session.disconnect(retiredCause) }
+            return
+        }
+        owner.collectors.forEach(Job::start)
+        session.connect()
+        synchronized(lock) {
+            if (active !== owner) return
+            setConnection(owner, session.connection.value)
+        }?.start()
     }
 
-    override suspend fun refresh(featureIds: Set<FeatureId>) {
-        val holder = mutex.withLock { active }
-            ?: return
-        if (!isCurrent(holder)) return
-        holder.session.refresh(featureIds)
+    override suspend fun refresh(target: SessionTarget, featureIds: Set<FeatureId>) {
+        val (owner, work) = admit(target) { it.refresh(featureIds) } ?: return
+        try {
+            work.await()
+        } catch (error: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (isCurrent(owner)) throw error
+        } finally {
+            work.cancel()
+        }
     }
 
     override suspend fun execute(
+        target: SessionTarget,
         command: FeatureCommand,
         requestId: RequestId?,
     ): OperationResult {
-        val holder = mutex.withLock { active }
-        if (holder == null || !isCurrent(holder)) {
-            return OperationResult.failed(
-                requestId ?: RequestId("engine-unavailable-${clock()}"),
-                FailureReason.NOT_CONNECTED,
-            )
-        }
-        val result = holder.session.execute(command, requestId)
-        return if (isCurrent(holder)) {
-            result
-        } else {
-            OperationResult.failed(
-                result.requestId,
-                FailureReason.GENERATION_INVALIDATED,
-                "session generation ${holder.generation} is no longer active",
-            )
+        val id = requestId ?: RequestId("engine-${UUID.randomUUID()}")
+        val (owner, work) = admit(target) { it.execute(command, id) }
+            ?: return OperationResult.failed(id, synchronized(lock) {
+                val current = _snapshot.value
+                if (current != null &&
+                    (current.deviceId != target.deviceId || current.generationId != target.generationId ||
+                        current.connection is SessionState.Idle)
+                ) FailureReason.GENERATION_INVALIDATED else FailureReason.NOT_CONNECTED
+            })
+        return try {
+            val result = work.await()
+            if (isCurrent(owner)) result.copy(requestId = id)
+            else OperationResult.failed(id, FailureReason.GENERATION_INVALIDATED)
+        } catch (_: CancellationException) {
+            if (isCurrent(owner)) OperationResult(id, OperationPhase.CANCELLED, FailureReason.CANCELLED)
+            else OperationResult.failed(id, FailureReason.GENERATION_INVALIDATED)
+        } finally {
+            work.cancel()
         }
     }
 
-    override suspend fun disconnect(cause: DisconnectCause) {
-        cancelReconnect()
-        transitionMutex.withLock {
-            val current = mutex.withLock {
-                desired = null
-                active.also { active = null }
-            }
-            current?.collectorJobs?.forEach(Job::cancel)
-            current?.session?.disconnect(cause)
+    private fun <T> admit(
+        target: SessionTarget,
+        operation: suspend (HeadphoneSession) -> T,
+    ): Pair<Owner, Deferred<T>>? = synchronized(lock) {
+        val owner = active ?: return null
+        val session = owner.session ?: return null
+        if (owner.deviceId != target.deviceId || owner.generation != target.generationId ||
+            _snapshot.value?.connection !is SessionState.Ready ||
+            session.connection.value !is SessionState.Ready
+        ) return null
+        val work = scope.async(start = CoroutineStart.LAZY) {
+            if (!isCurrent(owner)) throw CancellationException("session retired")
+            operation(session)
         }
-        val previous = _snapshot.value ?: return
-        _snapshot.value = previous.copy(
-            connection = SessionState.Idle(previous.deviceId, previous.generationId),
-            state = previous.state.markAllStale(),
-            emittedAtMillis = nextEmissionMillis(previous),
-        )
+        owner.operations.add(work)
+        work.invokeOnCompletion { synchronized(lock) { owner.operations.remove(work) } }
+        owner to work
+    }
+
+    override suspend fun disconnect(cause: DisconnectCause) {
+        val pending = synchronized(lock) {
+            lastSelection = ++selectionCounter
+            retire(cause)
+            _snapshot.value?.let { previous ->
+                _snapshot.value = previous.copy(
+                    connection = SessionState.Idle(previous.deviceId, previous.generationId),
+                    state = previous.state.markAllStale(),
+                    lastOperation = null,
+                    emittedAtMillis = nextEmissionMillis(previous),
+                )
+            }
+            closing
+        }
+        pending?.join()
     }
 
     suspend fun close() = disconnect(DisconnectCause.REQUESTED)
 
-    /** Debug-only escape hatch for a vendor trace UI; normal commands never use it. */
-    suspend fun activeSession(): HeadphoneSession? = mutex.withLock { active?.session }
-
-    private suspend fun startSession(
-        candidate: DeviceCandidate,
-        transportFactory: TransportFactory,
-        reconnectAttempt: Int,
-        expectedCurrent: ActiveSession? = null,
-        resolvedMatch: DriverMatch? = null,
-    ): Long = transitionMutex.withLock {
-        if (expectedCurrent != null && !isCurrent(expectedCurrent)) {
-            return@withLock expectedCurrent.generation
-        }
-        val match = resolvedMatch ?: driverRegistry.resolve(candidate)
-        val generation = mutex.withLock { ++generationCounter }
-        if (match == null) {
-            _snapshot.value = HeadphoneSnapshot(
-                deviceId = candidate.identity.id,
-                generationId = generation,
-                connection = SessionState.Failed(
-                    candidate.identity.id,
-                    generation,
-                    FailureCategory.UNSUPPORTED_DEVICE,
-                    DisconnectCause.PROTOCOL_ERROR,
-                    "no driver matched candidate",
-                ),
-                emittedAtMillis = clock(),
-            )
-            return generation
-        }
-
-        val created = match.provider.createSession(
-            DriverSessionContext(candidate, transportFactory),
-        )
-        val previous = mutex.withLock {
-            active.also { active = null }
-        }
-        previous?.collectorJobs?.forEach(Job::cancel)
-        previous?.session?.disconnect(DisconnectCause.SUPERSEDED)
-
-        val holder = ActiveSession(
-            generation = generation,
-            candidate = candidate,
-            transportFactory = transportFactory,
-            session = created,
-            reconnectAttempt = reconnectAttempt,
-        )
-        mutex.withLock { active = holder }
-        _snapshot.value = HeadphoneSnapshot(
-            deviceId = candidate.identity.id,
-            generationId = generation,
-            connection = SessionState.Detecting(candidate.identity.id, generation),
-            emittedAtMillis = clock(),
-        )
-        attachCollectors(holder)
-        created.connect()
-
-        val terminal = created.connection.value
-        if (terminal is SessionState.Failed && isCurrent(holder)) {
-            scheduleReconnect(holder, terminal.cause)
-        }
-        return generation
+    /** Debug-only escape hatch for a vendor trace UI. */
+    suspend fun activeSession(target: SessionTarget? = null): HeadphoneSession? = synchronized(lock) {
+        active?.takeIf { target == null || it.deviceId == target.deviceId && it.generation == target.generationId }?.session
     }
 
-    private fun attachCollectors(holder: ActiveSession) {
-        holder.collectorJobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            holder.session.connection.collect { value ->
-                if (!isCurrent(holder)) return@collect
-                val connection = value.withGeneration(holder.generation)
-                updateSnapshot(holder, connection = connection)
-                if (connection is SessionState.Failed) {
-                    scheduleReconnect(holder, connection.cause)
+    private fun retire(cause: DisconnectCause) {
+        val owner = active ?: return
+        active = null
+        owner.retiredCause = cause
+        owner.retry?.cancel()
+        owner.collectors.forEach(Job::cancel)
+        owner.operations.toList().forEach(Job::cancel)
+        val session = owner.session ?: return
+        owner.opening.cancel()
+        val previous = closing
+        closing = scope.launch(start = CoroutineStart.LAZY) {
+            previous?.join()
+            withContext(NonCancellable) {
+                owner.opening.join()
+                session.disconnect(cause)
+            }
+        }
+    }
+
+    private fun attachCollectors(owner: Owner, session: HeadphoneSession) {
+        owner.collectors += scope.launch(start = CoroutineStart.LAZY) {
+            session.connection.collect { value ->
+                synchronized(lock) {
+                    if (active !== owner || session.connection.value != value ||
+                        value is SessionState.Idle && _snapshot.value?.connection is SessionState.Detecting
+                    ) return@collect
+                    setConnection(owner, value)
+                }?.start()
+            }
+        }
+        owner.collectors += scope.launch(start = CoroutineStart.LAZY) {
+            session.profile.collect { value -> update(owner) { it.copy(profile = value) } }
+        }
+        owner.collectors += scope.launch(start = CoroutineStart.LAZY) {
+            session.state.collect { value -> update(owner) { it.copy(state = value) } }
+        }
+        owner.collectors += scope.launch(start = CoroutineStart.LAZY) {
+            session.operations.collect { value ->
+                val event = value.copy(generationId = owner.generation)
+                synchronized(lock) {
+                    if (active !== owner) return@collect
+                    _operations.tryEmit(event)
+                    update(owner) { it.copy(lastOperation = event) }
                 }
             }
         }
-        holder.collectorJobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            holder.session.profile.collect { value ->
-                if (isCurrent(holder)) updateSnapshot(holder, profile = SnapshotValue(value))
-            }
-        }
-        holder.collectorJobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            holder.session.state.collect { value ->
-                if (isCurrent(holder)) updateSnapshot(holder, state = value)
-            }
-        }
-        holder.collectorJobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            holder.session.operations.collect { value ->
-                if (!isCurrent(holder)) return@collect
-                val event = value.copy(generationId = holder.generation)
-                _operations.emit(event)
-                updateSnapshot(holder, lastOperation = SnapshotValue(event))
-            }
-        }
     }
 
-    private fun updateSnapshot(
-        holder: ActiveSession,
-        connection: SessionState? = null,
-        profile: SnapshotValue<moe.chenxy.headphones.core.feature.DeviceProfile?>? = null,
-        state: HeadphoneState? = null,
-        lastOperation: SnapshotValue<OperationEvent?>? = null,
-    ) {
-        if (!isCurrent(holder)) return
-        _snapshot.update { current ->
-            if (current == null || current.generationId != holder.generation) return@update current
-            current.copy(
-                connection = connection ?: current.connection,
-                profile = profile?.value ?: current.profile,
-                state = state ?: current.state,
-                lastOperation = lastOperation?.value ?: current.lastOperation,
-                emittedAtMillis = nextEmissionMillis(current),
+    private fun setConnection(owner: Owner, value: SessionState): Job? {
+        if (owner.retry != null && value is SessionState.Failed) return null
+        update(owner) { it.copy(connection = value.withGeneration(owner.generation)) }
+        if (value !is SessionState.Failed) return null
+        val nextAttempt = owner.attempt + 1
+        val wait = reconnectPolicy.delayMillis(nextAttempt, value.cause) ?: return null
+        update(owner) {
+            it.copy(
+                connection = SessionState.Reconnecting(owner.deviceId, owner.generation, nextAttempt, value.cause),
+                state = it.state.markAllStale(),
             )
         }
+        owner.retry = scope.launch(start = CoroutineStart.LAZY) {
+            delayForReconnect(wait)
+            val replacement = synchronized(lock) {
+                if (active !== owner) return@launch
+                owner.retry = null
+                reserve(owner.candidate, owner.factory, owner.match, nextAttempt)
+            }
+            replacement.opening.join()
+        }
+        return owner.retry
     }
 
-    /**
-     * IPC consumers use this field as the ordering key within one generation.
-     * Multiple state and operation callbacks can be collected in the same wall-clock
-     * millisecond, so a raw clock value is not sufficient to distinguish them.
-     */
+    private fun update(owner: Owner, transform: (HeadphoneSnapshot) -> HeadphoneSnapshot) {
+        synchronized(lock) {
+            if (active !== owner) return
+            val current = _snapshot.value ?: return
+            _snapshot.value = transform(current).copy(emittedAtMillis = nextEmissionMillis(current))
+        }
+    }
+
     private fun nextEmissionMillis(current: HeadphoneSnapshot): Long =
         maxOf(clock(), current.emittedAtMillis + 1)
 
-    private fun scheduleReconnect(holder: ActiveSession, cause: DisconnectCause) {
-        if (!isCurrent(holder) || reconnectJob?.isActive == true) return
-        val nextAttempt = holder.reconnectAttempt + 1
-        val delayMillis = reconnectPolicy.delayMillis(nextAttempt, cause) ?: return
-        val wanted = desired ?: return
-        updateSnapshot(
-            holder,
-            connection = SessionState.Reconnecting(
-                holder.candidate.identity.id,
-                holder.generation,
-                nextAttempt,
-                cause,
-            ),
-            state = snapshot.value?.state?.markAllStale(),
-        )
-        reconnectJob = scope.launch {
-            delayForReconnect(delayMillis)
-            val stillWanted = mutex.withLock {
-                desired?.takeIf { it.candidate.identity.id == wanted.candidate.identity.id }
-            } ?: return@launch
-            if (!isCurrent(holder)) return@launch
-            reconnectJob = null
-            startSession(
-                stillWanted.candidate,
-                stillWanted.transportFactory,
-                reconnectAttempt = nextAttempt,
-                expectedCurrent = holder,
-            )
-        }
-    }
+    private fun isCurrent(owner: Owner): Boolean = synchronized(lock) { active === owner }
 
-    private suspend fun cancelReconnect() {
-        val pending = mutex.withLock {
-            reconnectJob.also { reconnectJob = null }
-        }
-        pending?.cancelAndJoin()
-    }
-
-    private fun isCurrent(holder: ActiveSession): Boolean =
-        active?.let { it.generation == holder.generation && it.session === holder.session } == true
-
-    private data class DesiredConnection(
+    private class Owner(
         val candidate: DeviceCandidate,
-        val transportFactory: TransportFactory,
-    )
-
-    private data class ActiveSession(
+        val factory: TransportFactory,
+        val match: DriverMatch,
         val generation: Long,
-        val candidate: DeviceCandidate,
-        val transportFactory: TransportFactory,
-        val session: HeadphoneSession,
-        val reconnectAttempt: Int,
-        val collectorJobs: MutableList<Job> = mutableListOf(),
-    )
-
-    private data class SnapshotValue<T>(val value: T)
+        val attempt: Int,
+    ) {
+        val deviceId get() = candidate.identity.id
+        lateinit var opening: Job
+        var session: HeadphoneSession? = null
+        var retiredCause: DisconnectCause = DisconnectCause.SUPERSEDED
+        var retry: Job? = null
+        val collectors = mutableListOf<Job>()
+        val operations = mutableSetOf<Job>()
+    }
 }
 
 private fun SessionState.withGeneration(generationId: Long): SessionState = when (this) {

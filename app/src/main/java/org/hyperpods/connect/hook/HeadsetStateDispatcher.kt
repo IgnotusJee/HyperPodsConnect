@@ -25,6 +25,7 @@ object HeadsetStateDispatcher : HookContext() {
     private var appRequestReceiverRegistered = false
     private val profileHandler by lazy(LazyThreadSafetyMode.NONE) { Handler(Looper.getMainLooper()) }
     private var pendingProfileConnect: Runnable? = null
+    private var pendingProfileDevice: BluetoothDevice? = null
 
     override fun onHook() {
         runCatching {
@@ -42,11 +43,10 @@ object HeadsetStateDispatcher : HookContext() {
             val currState = args[2] as Int
             val fromState = args[1] as Int
             val device = args[0] as BluetoothDevice?
-            val handler = getObjectField(instance, "mHandler") as Handler
             if (device == null || currState == fromState) {
                 return@hookAfter
             }
-            handler.post {
+            profileHandler.post {
                 Log.d("HyperPodsConnect", "A2DP Connection State: $currState")
                 val context = instance as ContextWrapper
                 registerAppRequestReceiver(context)
@@ -94,7 +94,7 @@ object HeadsetStateDispatcher : HookContext() {
                         ) {
                             cancelPendingProfileConnect()
                             Log.d("HyperPodsConnect", "LE Audio profile disconnected")
-                            HeadphoneSessionCoordinator.onBluetoothProfileDisconnected(context, device)
+                            HeadphoneSessionCoordinator.onBluetoothProfileDisconnected(context, device, leAudioGroupId(device))
                         }
                     }
                     HeadphoneActionContract.ACTION_HEADPHONE_UI_INIT -> {
@@ -105,12 +105,14 @@ object HeadsetStateDispatcher : HookContext() {
                     }
                     HeadphoneActionContract.ACTION_CONNECT_POD_REQUEST -> {
                         val device = intent.getParcelableExtra("device", BluetoothDevice::class.java) ?: return
-                Log.d("HyperPodsConnect", "connect request from app device=${device.name}")
+                        cancelPendingProfileConnect()
+                        Log.d("HyperPodsConnect", "connect request from app device=${device.name}")
                         HeadphoneSessionCoordinator.connectPod(context, device, prefs)
                     }
                     HeadphoneActionContract.ACTION_DISCONNECT_POD_REQUEST -> {
                         val device = intent.getParcelableExtra("device", BluetoothDevice::class.java) ?: return
-                Log.d("HyperPodsConnect", "disconnect request from app device=${device.name}")
+                        if (pendingProfileDevice == device) cancelPendingProfileConnect()
+                        Log.d("HyperPodsConnect", "disconnect request from app device=${device.name}")
                         HeadphoneSessionCoordinator.disconnectedPod(context, device)
                     }
                 }
@@ -128,10 +130,12 @@ object HeadsetStateDispatcher : HookContext() {
         cancelPendingProfileConnect()
         val connect = Runnable {
             pendingProfileConnect = null
+            pendingProfileDevice = null
             val groupId = leAudioGroupId(device)
             Log.i("HyperPodsConnect", "LE Audio group settled; starting session group=$groupId")
             HeadphoneSessionCoordinator.connectPodFromProfile(context, device, prefs, groupId)
         }
+        pendingProfileDevice = device
         pendingProfileConnect = connect
         profileHandler.postDelayed(connect, LE_AUDIO_GROUP_SETTLE_MS)
     }
@@ -139,6 +143,7 @@ object HeadsetStateDispatcher : HookContext() {
     private fun cancelPendingProfileConnect() {
         pendingProfileConnect?.let(profileHandler::removeCallbacks)
         pendingProfileConnect = null
+        pendingProfileDevice = null
     }
 
     private fun leAudioGroupId(device: BluetoothDevice): Int? = runCatching {

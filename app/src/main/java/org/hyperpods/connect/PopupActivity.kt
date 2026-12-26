@@ -36,6 +36,7 @@ import moe.chenxy.headphones.core.feature.FeatureId
 import moe.chenxy.headphones.core.feature.NoiseControlMode
 import moe.chenxy.headphones.core.operation.FeatureCommand
 import org.hyperpods.connect.config.ConfigManager
+import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.ipc.HeadphoneCommandClient
 import org.hyperpods.connect.ipc.HeadphoneSnapshotReceiver
 import org.hyperpods.connect.ipc.sendIdentitySharedBroadcast
@@ -79,10 +80,12 @@ class PopupActivity : ComponentActivity() {
         val bluetoothDevice = intent.parcelableDevice("android.bluetooth.device.extra.DEVICE")
         val forceModulePopup = intent.getBooleanExtra(ConnectedPopupContract.EXTRA_FORCE_MODULE_POPUP, false)
         val connectionEdgePopup = intent.getBooleanExtra(ConnectedPopupContract.EXTRA_CONNECTION_EDGE_POPUP, false)
+        val expectedHost = intent.getStringExtra(ConnectedPopupContract.EXTRA_EXPECTED_HOST)
         val expectedGeneration = intent.getLongExtra(ConnectedPopupContract.EXTRA_EXPECTED_GENERATION, -1L)
         val expectedEmittedAtMillis = intent.getLongExtra(ConnectedPopupContract.EXTRA_EXPECTED_EMITTED_AT, -1L)
         val expectedDeviceId = intent.getStringExtra(ConnectedPopupContract.EXTRA_EXPECTED_DEVICE_ID)
         val expectedAddress = intent.getStringExtra(ConnectedPopupContract.EXTRA_EXPECTED_ADDRESS)
+            ?: bluetoothDevice?.address
         if (!forceModulePopup && appConfig.notificationClickAction != ConfigManager.NOTIFICATION_CLICK_MODULE_POPUP) {
             openNotificationTarget(appConfig.notificationClickAction, bluetoothDevice)
             finish()
@@ -99,6 +102,7 @@ class PopupActivity : ComponentActivity() {
             AppTheme(colorSchemeMode = colorSchemeMode, accentMode = prefs.getInt("accent_mode", 0)) {
                 PopupContent(
                     connectionEdgePopup = connectionEdgePopup,
+                    expectedHost = expectedHost,
                     expectedGeneration = expectedGeneration,
                     expectedEmittedAtMillis = expectedEmittedAtMillis,
                     expectedDeviceId = expectedDeviceId,
@@ -164,6 +168,7 @@ class PopupActivity : ComponentActivity() {
 @Composable
 private fun PopupContent(
     connectionEdgePopup: Boolean,
+    expectedHost: String?,
     expectedGeneration: Long,
     expectedEmittedAtMillis: Long,
     expectedDeviceId: String?,
@@ -175,6 +180,9 @@ private fun PopupContent(
     val context = LocalContext.current
     val showDialog = remember { mutableStateOf(false) }
     val headphoneUiState = HeadphoneUiStore.state.collectAsState().value
+    val displayedTarget = remember { mutableStateOf<HeadphoneCommandTarget?>(null) }
+    val currentTarget = headphoneUiState.takeIf { it.connected }?.commandTarget()?.takeIf { it.isValid }
+    val commandTarget = currentTarget?.takeIf { it == displayedTarget.value }
     val presentation = headphoneUiState.toPresentationState()
 
     val prefs = remember { context.getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE) }
@@ -200,6 +208,7 @@ private fun PopupContent(
             connectionPopupSnapshotDecision(
                 connectionEdgePopup = connectionEdgePopup,
                 currentlyShown = showDialog.value,
+                expectedHost = expectedHost,
                 expectedGeneration = expectedGeneration,
                 expectedEmittedAtMillis = expectedEmittedAtMillis,
                 expectedDeviceId = expectedDeviceId,
@@ -214,6 +223,7 @@ private fun PopupContent(
             }
             ConnectionPopupSnapshotDecision.UPDATE -> Unit
         }
+        displayedTarget.value = currentTarget?.takeIf { expectedAddress == null || state.supportsAddress(expectedAddress) }
         deviceName.value = state.title
         showDialog.value = if (connectionEdgePopup) true else state.connected || showDialog.value
         fun battery(component: PresentationBatterySlot): BatterySlotPresentation? = state.batteries[component]?.let {
@@ -245,9 +255,9 @@ private fun PopupContent(
 
     // Manual opens retain the historical timeout fallback. An automatic connection popup must
     // match the exact generation/address snapshot or close without presenting stale state.
-    // Periodic refresh: poll earbuds every 15s while popup is open
     LaunchedEffect(
         connectionEdgePopup,
+        expectedHost,
         expectedGeneration,
         expectedEmittedAtMillis,
         expectedDeviceId,
@@ -261,24 +271,28 @@ private fun PopupContent(
             }
             showDialog.value = true
         }
+    }
 
+    LaunchedEffect(commandTarget) {
+        val target = commandTarget ?: return@LaunchedEffect
         while (true) {
             delay(15_000)
-            HeadphoneCommandClient.execute(context, FeatureCommand.RefreshAll)
+            HeadphoneCommandClient.execute(context, target, FeatureCommand.RefreshAll)
         }
     }
 
     fun setAncMode(mode: NoiseControlMode) {
-        HeadphoneCommandClient.execute(context, FeatureCommand.SetNoiseControl(mode))
+        HeadphoneCommandClient.execute(context, commandTarget ?: return, FeatureCommand.SetNoiseControl(mode))
     }
 
     fun setGameMode(enabled: Boolean) {
-        HeadphoneCommandClient.execute(context, FeatureCommand.SetLowLatency(enabled))
+        HeadphoneCommandClient.execute(context, commandTarget ?: return, FeatureCommand.SetLowLatency(enabled))
     }
 
     fun setTransparencyVocalEnhancement(enabled: Boolean) {
         HeadphoneCommandClient.execute(
             context,
+            commandTarget ?: return,
             FeatureCommand.SetTransparencyVocalEnhancement(enabled),
         )
     }

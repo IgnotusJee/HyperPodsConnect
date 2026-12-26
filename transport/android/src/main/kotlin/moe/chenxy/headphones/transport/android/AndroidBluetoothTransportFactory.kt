@@ -31,7 +31,7 @@ class AndroidBluetoothTransportFactory(
             val connectedGroupMembers =
                 leAudioGroupResolver.resolveConnectedGroupMembers(platformDevice)
             val endpoint = gattDeviceResolver.resolve(connectedGroupMembers, spec)
-                ?: connectedGroupMembers.first()
+                ?: platformDevice
             AndroidGattTransportFactory(
                 context = appContext,
                 platformDevice = endpoint,

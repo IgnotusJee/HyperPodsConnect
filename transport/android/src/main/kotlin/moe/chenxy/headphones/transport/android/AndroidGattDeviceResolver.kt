@@ -11,8 +11,6 @@ fun interface AndroidGattDeviceResolver {
     ): BluetoothDevice?
 
     companion object {
-        val DIRECT = AndroidGattDeviceResolver { connectedDevices, _ ->
-            connectedDevices.firstOrNull()
-        }
+        val DIRECT = AndroidGattDeviceResolver { _, _ -> null }
     }
 }

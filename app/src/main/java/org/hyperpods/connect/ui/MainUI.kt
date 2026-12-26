@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -52,6 +53,7 @@ import org.hyperpods.connect.config.DeviceArtworkSource
 import org.hyperpods.connect.config.PodImagePrefs
 import org.hyperpods.connect.config.PodImageResource
 import org.hyperpods.connect.ipc.HeadphoneSnapshotReceiver
+import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.ipc.HeadphoneCommandClient
 import org.hyperpods.connect.ipc.IpcSenderPolicy
 import org.hyperpods.connect.ipc.isSentFrom
@@ -122,7 +124,10 @@ fun MainUI(
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    val headphoneUiState by HeadphoneUiStore.state.collectAsState()
+    val headphoneUiState = HeadphoneUiStore.state.collectAsState().value
+    val currentTarget = headphoneUiState.takeIf { it.connected }?.commandTarget()?.takeIf { it.isValid }
+    var displayedTarget by remember { mutableStateOf<HeadphoneCommandTarget?>(null) }
+    val commandTarget = currentTarget?.takeIf { it == displayedTarget }
 
     val mainTitle = remember { mutableStateOf("") }
     val batteryParams = remember { mutableStateOf(HeadphoneBatteryPresentation()) }
@@ -259,6 +264,7 @@ fun MainUI(
             ?.displayed?.toBooleanStrictOrNull()
             ?.let { dualDeviceConnection.value = it }
 
+        displayedTarget = currentTarget
         if (state.connected) {
             connectingDeviceAddress = null
             earphonePrefs.value = PodImagePrefs.upsertConnected(
@@ -355,18 +361,18 @@ fun MainUI(
         }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(currentTarget) {
         while (true) {
             sendBluetoothModuleBroadcast(context, HeadphoneActionContract.ACTION_HEADPHONE_UI_INIT)
-            HeadphoneCommandClient.execute(context, FeatureCommand.RefreshAll)
+            currentTarget?.let { HeadphoneCommandClient.execute(context, it, FeatureCommand.RefreshAll) }
             delay(30_000L)
         }
     }
 
-    LaunchedEffect(selectedTab, hookConnected.value) {
+    LaunchedEffect(selectedTab, hookConnected.value, currentTarget) {
         sendBluetoothModuleBroadcast(context, HeadphoneActionContract.ACTION_HEADPHONE_UI_INIT)
         if (selectedTab == MainTab.Module || hookConnected.value) {
-            HeadphoneCommandClient.execute(context, FeatureCommand.RefreshAll)
+            currentTarget?.let { HeadphoneCommandClient.execute(context, it, FeatureCommand.RefreshAll) }
         }
     }
 
@@ -379,20 +385,21 @@ fun MainUI(
     }
 
     fun setAncMode(mode: NoiseControlMode) {
-        HeadphoneCommandClient.execute(context, FeatureCommand.SetNoiseControl(mode))
+        HeadphoneCommandClient.execute(context, commandTarget ?: return, FeatureCommand.SetNoiseControl(mode))
     }
 
     fun setAmbientSoundLevel(level: Int) {
-        HeadphoneCommandClient.execute(context, FeatureCommand.SetAmbientSoundLevel(level))
+        HeadphoneCommandClient.execute(context, commandTarget ?: return, FeatureCommand.SetAmbientSoundLevel(level))
     }
 
     fun setGameMode(enabled: Boolean) {
-        HeadphoneCommandClient.execute(context, FeatureCommand.SetLowLatency(enabled))
+        HeadphoneCommandClient.execute(context, commandTarget ?: return, FeatureCommand.SetLowLatency(enabled))
     }
 
     fun setTransparencyVocalEnhancement(enabled: Boolean) {
         HeadphoneCommandClient.execute(
             context,
+            commandTarget ?: return,
             FeatureCommand.SetTransparencyVocalEnhancement(enabled),
         )
     }
@@ -432,12 +439,13 @@ fun MainUI(
     }
 
     fun setSpatialAudioMode(mode: SpatialAudioMode) {
-        HeadphoneCommandClient.execute(context, FeatureCommand.SetSpatialAudio(mode))
+        HeadphoneCommandClient.execute(context, commandTarget ?: return, FeatureCommand.SetSpatialAudio(mode))
     }
 
     fun setSpatialSoundSwitch(enabled: Boolean) {
         HeadphoneCommandClient.execute(
             context,
+            commandTarget ?: return,
             FeatureCommand.SetSpatialSoundSwitch(enabled),
         )
     }
@@ -445,6 +453,7 @@ fun MainUI(
     fun setEqPreset(presetId: String) {
         HeadphoneCommandClient.execute(
             context,
+            commandTarget ?: return,
             FeatureCommand.SetEqualizerPreset(EqualizerPreset(presetId)),
         )
     }
@@ -452,6 +461,7 @@ fun MainUI(
     fun setEqCurve(curve: EqualizerCurve) {
         HeadphoneCommandClient.execute(
             context,
+            commandTarget ?: return,
             FeatureCommand.SetEqualizerCurve(curve),
         )
     }
@@ -459,6 +469,7 @@ fun MainUI(
     fun renameEqPreset(presetId: String, name: String) {
         HeadphoneCommandClient.execute(
             context,
+            commandTarget ?: return,
             FeatureCommand.RenameEqualizerPreset(EqualizerPreset(presetId, name)),
         )
     }
@@ -466,6 +477,7 @@ fun MainUI(
     fun deleteEqPreset(presetId: String) {
         HeadphoneCommandClient.execute(
             context,
+            commandTarget ?: return,
             FeatureCommand.DeleteEqualizerPreset(presetId),
         )
     }
@@ -473,6 +485,7 @@ fun MainUI(
     fun setDualDeviceConnection(enabled: Boolean) {
         HeadphoneCommandClient.execute(
             context,
+            commandTarget ?: return,
             FeatureCommand.SetDualDeviceConnection(enabled),
         )
     }
@@ -548,12 +561,6 @@ fun MainUI(
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             runCatching { context.startActivity(this) }
                 .onFailure { Toast.makeText(context, R.string.connect_failed, Toast.LENGTH_SHORT).show() }
-        }
-    }
-
-    fun refreshStatus() {
-        if (hookConnected.value) {
-            HeadphoneCommandClient.execute(context, FeatureCommand.RefreshAll)
         }
     }
 
@@ -696,28 +703,28 @@ fun MainUI(
                 onLogLevelChange = {
                     logLevel.value = it
                     ConfigManager.updateLogLevel(prefs, xposedService, it)
-                    broadcastConfigChanged(context, "com.android.bluetooth")
-                    broadcastConfigChanged(context, "com.milink.service")
-                    broadcastConfigChanged(context, "com.xiaomi.bluetooth")
+                    broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
+                    broadcastConfigChanged(context, "com.milink.service", commandTarget)
+                    broadcastConfigChanged(context, "com.xiaomi.bluetooth", commandTarget)
                 },
                 islandMode = islandMode,
                 onIslandModeChange = {
                     islandMode.value = it
                     ConfigManager.updateIslandMode(prefs, xposedService, it)
-                    broadcastConfigChanged(context, "com.android.bluetooth")
-                    broadcastConfigChanged(context, "com.xiaomi.bluetooth")
+                    broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
+                    broadcastConfigChanged(context, "com.xiaomi.bluetooth", commandTarget)
                 },
                 islandShowTimings = islandShowTimings,
                 onIslandShowTimingsChange = {
                     islandShowTimings.value = it
                     ConfigManager.updateIslandShowTimings(prefs, xposedService, it)
-                    broadcastConfigChanged(context, "com.android.bluetooth")
+                    broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
                 },
                 connectionPopupEnabled = connectionPopupEnabled,
                 onConnectionPopupEnabledChange = {
                     connectionPopupEnabled.value = it
                     ConfigManager.updateConnectionPopupEnabled(prefs, xposedService, it)
-                    broadcastConfigChanged(context, "com.android.bluetooth")
+                    broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
                 },
                 appLanguage = appLanguage,
                 onAppLanguageChange = {
@@ -752,7 +759,7 @@ fun MainUI(
                 onNotificationClickActionChange = {
                     notificationClickAction.value = it
                     ConfigManager.updateNotificationClickAction(prefs, xposedService, it)
-                    broadcastConfigChanged(context, "com.xiaomi.bluetooth")
+                    broadcastConfigChanged(context, "com.xiaomi.bluetooth", commandTarget)
                 },
                 moreClickAction = moreClickAction,
                 onMoreClickActionChange = {
@@ -768,10 +775,10 @@ fun MainUI(
                 onHyperOsPresentationTypeIdChange = {
                     hyperOsPresentationTypeId.value = it
                     ConfigManager.updateHyperOsPresentationTypeId(prefs, xposedService, it)
-                    broadcastConfigChanged(context, "com.android.bluetooth")
-                    broadcastConfigChanged(context, "com.android.settings")
-                    broadcastConfigChanged(context, "com.milink.service")
-                    broadcastConfigChanged(context, "com.xiaomi.bluetooth")
+                    broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
+                    broadcastConfigChanged(context, "com.android.settings", commandTarget)
+                    broadcastConfigChanged(context, "com.milink.service", commandTarget)
+                    broadcastConfigChanged(context, "com.xiaomi.bluetooth", commandTarget)
                 },
                 onOpenTheme = { backStack.add(Screen.Theme) },
                 onOpenAbout = { backStack.add(Screen.About) },
@@ -812,17 +819,19 @@ fun MainUI(
                         .padding(padding),
                 ) {
                     if (equalizer != null) {
-                        EqualizerPage(
-                            feature = equalizer,
-                            curveState = headphoneUiState.equalizerCurve,
-                            onPresetChange = { setEqPreset(it) },
-                            onCurveChange = { setEqCurve(it) },
-                            onPresetRename = { presetId, name -> renameEqPreset(presetId, name) },
-                            onPresetDelete = { deleteEqPreset(it) },
-                            modifier = Modifier
-                                .overScrollVertical()
-                                .nestedScroll(equalizerScrollBehavior.nestedScrollConnection),
-                        )
+                        key(commandTarget) {
+                            EqualizerPage(
+                                feature = equalizer,
+                                curveState = headphoneUiState.equalizerCurve,
+                                onPresetChange = { setEqPreset(it) },
+                                onCurveChange = { setEqCurve(it) },
+                                onPresetRename = { presetId, name -> renameEqPreset(presetId, name) },
+                                onPresetDelete = { deleteEqPreset(it) },
+                                modifier = Modifier
+                                    .overScrollVertical()
+                                    .nestedScroll(equalizerScrollBehavior.nestedScrollConnection),
+                            )
+                        }
                     }
                 }
             }
@@ -931,7 +940,7 @@ fun MainUI(
                         onAdaptiveCapabilityOverrideChange = {
                             adaptiveCapabilityOverride.value = it
                             ConfigManager.updateAdaptiveCapabilityOverride(prefs, xposedService, it)
-                            broadcastConfigChanged(context, "com.android.bluetooth")
+                            broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
                             if (it == ConfigManager.CAPABILITY_OVERRIDE_FORCE_DISABLED &&
                                 displayAnc == NoiseControlMode.ADAPTIVE
                             ) {
@@ -942,19 +951,19 @@ fun MainUI(
                         onSpatialAudioCapabilityOverrideChange = {
                             spatialAudioCapabilityOverride.value = it
                             ConfigManager.updateSpatialAudioCapabilityOverride(prefs, xposedService, it)
-                            broadcastConfigChanged(context, "com.android.bluetooth")
+                            broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
                         },
                         spatialSoundSwitchCapabilityOverride = spatialSoundSwitchCapabilityOverride,
                         onSpatialSoundSwitchCapabilityOverrideChange = {
                             spatialSoundSwitchCapabilityOverride.value = it
                             ConfigManager.updateSpatialSoundSwitchCapabilityOverride(prefs, xposedService, it)
-                            broadcastConfigChanged(context, "com.android.bluetooth")
+                            broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
                         },
                         ancImplementationCapabilityOverride = ancImplementationCapabilityOverride,
                         onAncImplementationCapabilityOverrideChange = {
                             ancImplementationCapabilityOverride.value = it
                             ConfigManager.updateAncImplementationCapabilityOverride(prefs, xposedService, it)
-                            broadcastConfigChanged(context, "com.android.bluetooth")
+                            broadcastConfigChanged(context, "com.android.bluetooth", commandTarget)
                         },
                     )
                 }
@@ -1061,8 +1070,9 @@ private fun setLauncherIconHidden(context: Context, hidden: Boolean) {
     context.packageManager.setComponentEnabledSetting(component, state, PackageManager.DONT_KILL_APP)
 }
 
-private fun broadcastConfigChanged(context: Context, packageName: String) {
+private fun broadcastConfigChanged(context: Context, packageName: String, target: HeadphoneCommandTarget?) {
     Intent(HeadphoneActionContract.ACTION_CONFIG_CHANGED).apply {
+        target?.writeTo(this)
         setPackage(packageName)
         addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
         context.sendIdentitySharedBroadcast(this)

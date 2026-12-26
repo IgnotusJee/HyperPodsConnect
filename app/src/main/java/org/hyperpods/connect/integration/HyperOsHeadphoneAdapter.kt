@@ -5,6 +5,7 @@ import moe.chenxy.headphones.core.feature.NoiseControlMode
 import moe.chenxy.headphones.core.feature.FeatureId
 import moe.chenxy.headphones.core.feature.SpatialAudioMode
 import moe.chenxy.headphones.core.operation.FeatureCommand
+import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.ipc.HeadphoneCommandClient
 import org.hyperpods.connect.ui.state.HeadphoneUiState
 import org.hyperpods.connect.ui.state.HeadphoneUiStore
@@ -18,17 +19,19 @@ import org.hyperpods.connect.ui.state.HeadphoneUiStore
 object HyperOsHeadphoneAdapter {
     val state: HeadphoneUiState get() = HeadphoneUiStore.state.value
 
-    fun supports(address: String?): Boolean =
-        state.connected && state.deviceId != null && state.supportsAddress(address)
+    fun supports(address: String?): Boolean = ownedState(address) != null
 
-    fun execute(context: Context, command: FeatureCommand): String =
-        HeadphoneCommandClient.execute(context, command)
+    fun ownedState(address: String?): HeadphoneUiState? =
+        state.takeIf { it.connected && it.supportsAddress(address) && it.commandTarget()?.isValid == true }
 
-    fun setNoiseControl(context: Context, platformMode: Int): String =
-        execute(context, FeatureCommand.SetNoiseControl(noiseControlFromPlatform(platformMode)))
+    fun execute(context: Context, target: HeadphoneCommandTarget, command: FeatureCommand): String =
+        HeadphoneCommandClient.execute(context, target, command)
 
-    fun setSpatialAudio(context: Context, platformMode: Int): String =
-        execute(context, FeatureCommand.SetSpatialAudio(spatialAudioFromPlatform(platformMode)))
+    fun setNoiseControl(context: Context, target: HeadphoneCommandTarget, platformMode: Int): String =
+        execute(context, target, FeatureCommand.SetNoiseControl(noiseControlFromPlatform(platformMode)))
+
+    fun setSpatialAudio(context: Context, target: HeadphoneCommandTarget, platformMode: Int): String =
+        execute(context, target, FeatureCommand.SetSpatialAudio(spatialAudioFromPlatform(platformMode)))
 
     /** HyperOS uses this bit to choose between its three-part TWS and single-device UI. */
     fun isTwsDevice(): Boolean = state.isTwsForHyperOs()
@@ -50,30 +53,31 @@ object HyperOsHeadphoneAdapter {
         else -> SpatialAudioMode.OFF
     }
 
-    fun miuiRefreshPayload(): String {
+    fun miuiRefreshPayload(state: HeadphoneUiState, fromBluetooth: Boolean = true): String {
         val values = MutableList(16) { "" }
-        values[0] = miuiBatteryValue("LEFT", "SINGLE")
-        values[1] = miuiBatteryValue("RIGHT")
-        values[2] = miuiBatteryValue("CASE")
-        val noise = state.feature(FeatureId.NOISE_CONTROL.name)?.displayed
-        val vocalEnhancement = state
-            .feature(FeatureId.TRANSPARENCY_VOCAL_ENHANCEMENT.name)
-            ?.displayed?.toBooleanStrictOrNull() == true
-        values[7] = miuiAncLevel(noise, vocalEnhancement)
-        values[8] = "true"
+        values[0] = state.miuiBatteryValue("LEFT", "SINGLE")
+        values[1] = state.miuiBatteryValue("RIGHT")
+        values[2] = state.miuiBatteryValue("CASE")
+        values[7] = state.miuiAncLevel()
+        values[8] = fromBluetooth.toString()
         values[11] = "00"
         values[13] = "00"
         values[14] = "00"
         return values.joinToString(",")
     }
 
-    private fun miuiBatteryValue(primary: String, fallback: String? = null): String {
-        val battery = state.batteries[primary] ?: fallback?.let(state.batteries::get)
+    private fun HeadphoneUiState.miuiBatteryValue(primary: String, fallback: String? = null): String {
+        val battery = batteries[primary] ?: fallback?.let(batteries::get)
             ?: return "255"
         val level = battery.level.coerceIn(0, 100)
         return (if (battery.charging) level or 128 else level).toString()
     }
 }
+
+internal fun HeadphoneUiState.miuiAncLevel(): String = miuiAncLevel(
+    feature(FeatureId.NOISE_CONTROL.name)?.displayed,
+    feature(FeatureId.TRANSPARENCY_VOCAL_ENHANCEMENT.name)?.displayed?.toBooleanStrictOrNull() == true,
+)
 
 internal fun HeadphoneUiState.isTwsForHyperOs(): Boolean {
     if ("SINGLE" in batteries) return false

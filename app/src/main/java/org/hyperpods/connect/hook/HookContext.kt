@@ -4,11 +4,20 @@ import android.content.SharedPreferences
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Constructor
+import java.lang.reflect.Executable
 import java.lang.reflect.Method
+import java.util.concurrent.atomic.AtomicBoolean
 import org.hyperpods.connect.config.ConfigManager
 import org.hyperpods.connect.integration.HyperOsOfficialIslandConfig
 
 abstract class HookContext {
+    private class HookInstallation {
+        val active = AtomicBoolean(false)
+        val handles = mutableListOf<XposedInterface.HookHandle>()
+    }
+
+    private val currentInstallation = ThreadLocal<HookInstallation>()
+
     lateinit var module: XposedModule
     lateinit var appClassLoader: ClassLoader
     lateinit var prefs: SharedPreferences
@@ -42,14 +51,14 @@ abstract class HookContext {
             .apply { isAccessible = true }
 
     fun hookAfter(method: Method, block: HookParam.() -> Unit) {
-        module.hook(method).intercept { chain ->
+        hookAround(method) { chain ->
             val result = chain.proceed()
             HookParam(chain, result).apply(block).result
         }
     }
 
     fun hookBefore(method: Method, block: HookParam.() -> Unit) {
-        module.hook(method).intercept { chain ->
+        hookAround(method) { chain ->
             val param = HookParam(chain, null).apply(block)
             when {
                 param.hasResult -> param.result
@@ -60,9 +69,34 @@ abstract class HookContext {
     }
 
     fun hookConstructorAfter(constructor: Constructor<*>, block: HookParam.() -> Unit) {
-        module.hook(constructor).intercept { chain ->
+        hookAround(constructor) { chain ->
             chain.proceed().also { HookParam(chain, it).apply(block) }
         }
+    }
+
+    internal fun installHookGroup(block: () -> Unit) {
+        val previous = currentInstallation.get()
+        val installation = HookInstallation()
+        currentInstallation.set(installation)
+        try {
+            block()
+            installation.active.set(true)
+        } catch (failure: Throwable) {
+            // A callback already handed to the framework still sees a closed gate.
+            installation.handles.asReversed().forEach { handle -> runCatching { handle.unhook() } }
+            throw failure
+        } finally {
+            if (previous == null) currentInstallation.remove() else currentInstallation.set(previous)
+        }
+    }
+
+    internal fun hookAround(method: Executable, block: (XposedInterface.Chain) -> Any?) {
+        val installation = currentInstallation.get()
+        val gate = installation?.active
+        val handle = module.hook(method).intercept { chain ->
+            if (gate?.get() == false) chain.proceed() else block(chain)
+        }
+        installation?.handles?.add(handle)
     }
 }
 

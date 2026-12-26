@@ -14,6 +14,7 @@ import android.widget.Toast
 import kotlinx.serialization.json.Json
 import org.hyperpods.connect.BuildConfig
 import org.hyperpods.connect.hook.Log
+import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.ipc.sendIdentitySharedBroadcast
 import org.hyperpods.connect.utils.SystemApisUtils.isHyperOS
 import org.hyperpods.connect.integration.HeadphoneBatteryPresentation
@@ -116,10 +117,12 @@ object MiuiStrongToastUtil {
         context: Context,
         batteryParams: HeadphoneBatteryPresentation,
         device: BluetoothDevice,
+        target: HeadphoneCommandTarget,
     ) {
         val intent = Intent("org.hyperpods.connect.action.updatepodsnotification")
         intent.putExtra("batteryParams", batteryParams)
         intent.putExtra("device", device)
+        target.writeTo(intent)
         intent.`package` = "com.xiaomi.bluetooth"
         context.sendIdentitySharedBroadcast(intent)
     }

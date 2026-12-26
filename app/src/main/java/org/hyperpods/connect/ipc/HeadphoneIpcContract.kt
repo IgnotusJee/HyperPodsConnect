@@ -33,6 +33,8 @@ object HeadphoneIpcContract {
 
     const val EXTRA_CONTRACT_VERSION = "contract_version"
     const val EXTRA_REQUEST_ID = "request_id"
+    const val EXTRA_HOST_INSTANCE_ID = "host_instance_id"
+    const val EXTRA_GENERATION_ID = "generation_id"
     const val EXTRA_DEVICE_ID = "device_id"
     const val EXTRA_VENDOR_ID = "vendor_id"
     const val EXTRA_TYPE = "type"
@@ -68,16 +70,18 @@ object HeadphoneIpcContract {
     fun commandIntent(
         command: IpcCommandPayload,
         requestId: String = UUID.randomUUID().toString(),
-        deviceId: String? = null,
-        vendorId: String? = null,
+        target: HeadphoneCommandTarget? = null,
         targetPackage: String = BLUETOOTH_HOST_PACKAGE,
         timestamp: Long = System.currentTimeMillis(),
     ): Intent = Intent(ACTION_HEADPHONE_COMMAND).apply {
         setPackage(targetPackage)
         putExtra(EXTRA_CONTRACT_VERSION, VERSION)
         putExtra(EXTRA_REQUEST_ID, requestId)
-        putExtra(EXTRA_DEVICE_ID, deviceId)
-        putExtra(EXTRA_VENDOR_ID, vendorId)
+        require((command.type == TYPE_REQUEST_SNAPSHOT) == (target == null))
+        if (target != null) {
+            require(target.isValid)
+            target.writeTo(this)
+        }
         putExtra(EXTRA_TYPE, command.type)
         putExtra(EXTRA_PAYLOAD_JSON, HeadphoneIpcCodec.encodeCommand(command))
         putExtra(EXTRA_TIMESTAMP, timestamp)
@@ -112,10 +116,11 @@ object HeadphoneIpcContract {
             ?.let(HeadphoneIpcCodec::decodeCommand)
             ?: return null
         if (intent.getStringExtra(EXTRA_TYPE) != payload.type) return null
+        val target = if (payload.type == TYPE_REQUEST_SNAPSHOT) null
+            else HeadphoneCommandTarget.readFrom(intent)?.takeIf { it.isValid } ?: return null
         return IpcCommandEnvelope(
             requestId = requestId,
-            deviceId = intent.getStringExtra(EXTRA_DEVICE_ID),
-            vendorId = intent.getStringExtra(EXTRA_VENDOR_ID),
+            target = target,
             timestamp = intent.getLongExtra(EXTRA_TIMESTAMP, 0),
             payload = payload,
         )
@@ -259,8 +264,7 @@ data class IpcCommandPayload(
 
 data class IpcCommandEnvelope(
     val requestId: String,
-    val deviceId: String?,
-    val vendorId: String?,
+    val target: HeadphoneCommandTarget?,
     val timestamp: Long,
     val payload: IpcCommandPayload,
 )

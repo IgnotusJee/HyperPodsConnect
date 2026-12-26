@@ -10,6 +10,7 @@ import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import org.hyperpods.connect.ipc.EqualizerCurvePayload
+import org.hyperpods.connect.ipc.commandTarget
 import org.hyperpods.connect.ipc.HeadphoneIpcContract
 import org.hyperpods.connect.ipc.HeadphoneSnapshotPayload
 import org.hyperpods.connect.ipc.IpcCommandPayload
@@ -801,8 +802,7 @@ class OppoCustomEqDeviceTest {
             HeadphoneIpcContract.commandIntent(
                 command = payload,
                 requestId = requestId,
-                deviceId = target?.deviceId,
-                vendorId = target?.vendorId,
+                target = target?.commandTarget(),
             ),
         )
         println("OPPO_CUSTOM_EQ_REQUEST sent type=${payload.type} id=$requestId")

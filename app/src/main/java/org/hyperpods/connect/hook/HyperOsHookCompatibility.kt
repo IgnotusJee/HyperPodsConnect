@@ -39,9 +39,16 @@ data class HyperOsMethodContract(
     val className: String,
     val methodName: String,
     val parameterTypes: List<Class<*>>,
+    val returnType: Class<*>? = null,
 ) {
     val displayName: String
         get() = "$className#$methodName(${parameterTypes.joinToString { it.simpleName }})"
+
+    internal fun resolveIn(owner: Class<*>): java.lang.reflect.Method? = optionalRomMember {
+        owner.getDeclaredMethod(methodName, *parameterTypes.toTypedArray())
+            .takeIf { returnType == null || it.returnType == returnType }
+            ?.apply { isAccessible = true }
+    }
 }
 
 object HyperOsContractProbe {
@@ -52,7 +59,7 @@ object HyperOsContractProbe {
 }
 
 /**
- * Resolves one compatibility group atomically. A missing contract disables only that group and
+ * Checks and installs one compatibility group. A missing contract disables only that group and
  * emits one concise diagnostic instead of an exception for every process and every method.
  */
 class HyperOsHookContractResolver(private val hook: HookContext) {
@@ -63,20 +70,12 @@ class HyperOsHookContractResolver(private val hook: HookContext) {
         required: List<HyperOsMethodContract>,
         block: () -> Unit,
     ): Boolean {
-        val missing = HyperOsContractProbe.missing(required) { contract ->
-            runCatching {
-                hook.findMethod(
-                    contract.className,
-                    contract.methodName,
-                    *contract.parameterTypes.toTypedArray(),
-                )
-            }.isSuccess
-        }
+        val missing = HyperOsContractProbe.missing(required) { hook.resolveMethod(it) != null }
         if (missing.isNotEmpty()) {
             report(group, "DISABLED", missing.joinToString { it.displayName })
             return false
         }
-        return runCatching(block).fold(
+        return runCatching { hook.installHookGroup(block) }.fold(
             onSuccess = {
                 report(group, "ACTIVE", null)
                 true
@@ -100,3 +99,17 @@ class HyperOsHookContractResolver(private val hook: HookContext) {
         )
     }
 }
+
+internal fun HookContext.resolveMethod(contract: HyperOsMethodContract): java.lang.reflect.Method? =
+    optionalRomMember { findClass(contract.className) }?.let(contract::resolveIn)
+
+internal inline fun <T> optionalRomMember(resolve: () -> T): T? =
+    try {
+        resolve()
+    } catch (_: ReflectiveOperationException) {
+        null
+    } catch (_: SecurityException) {
+        null
+    } catch (_: LinkageError) {
+        null
+    }

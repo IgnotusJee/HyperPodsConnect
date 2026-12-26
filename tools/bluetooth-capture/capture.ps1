@@ -67,7 +67,7 @@ $script:ProcessDenylist = @(
 # contains "oppo" from inside com.android.bluetooth. If it is live during a
 # capture it competes for the SPP socket and injects our own packets into the
 # HCI log, which would turn our implementation into its own evidence.
-$script:OwnModulePackages = @('moe.chenxy.oppopods')
+$script:OwnModulePackages = @('org.hyperpods.connect')
 
 function Add-Result {
     param(

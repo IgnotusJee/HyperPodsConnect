@@ -1,6 +1,5 @@
 package moe.chenxy.headphones.transport.android
 
-import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -67,7 +66,7 @@ class GattTransport(
 
     private val openMutex = Mutex()
     private val ioMutex = Mutex()
-    private val generations = AtomicLong(0)
+    private var generationCounter = 0L
     private val lifecycleLock = Any()
 
     @Volatile
@@ -87,47 +86,58 @@ class GattTransport(
 
     override suspend fun open() {
         openMutex.withLock {
-            if (_state.value is TransportState.Open || _state.value is TransportState.Opening) return
-
-            tearDown(DisconnectCause.REQUESTED, requested = true)
-            _state.value = TransportState.Opening
-            _maxWriteSize.value = initialWriteSize()
-
-            val generation = generations.incrementAndGet()
+            val generation = synchronized(lifecycleLock) {
+                if (activeGeneration != NO_GENERATION) return
+                activeGeneration = ++generationCounter
+                _state.value = TransportState.Opening
+                _maxWriteSize.value = initialWriteSize()
+                activeGeneration
+            }
             val localQueue = GattOperationQueue(generation, operationTimeoutMillis)
-            val localNotifications = Channel<ByteArray>(Channel.UNLIMITED)
+            val localNotifications = Channel<ByteArray>(INCOMING_BUFFER)
             val localScope = CoroutineScope(SupervisorJob() + callbackDispatcher)
             val localClient = try {
                 clientFactory.create()
-            } catch (error: SecurityException) {
-                failOpen(
-                    generation,
-                    TransportFailure(DisconnectCause.PERMISSION_DENIED, error.message),
-                )
-                return
-            } catch (error: Throwable) {
-                failOpen(
-                    generation,
-                    TransportFailure(DisconnectCause.TRANSPORT_ERROR, error.message),
-                )
+            } catch (error: Exception) {
+                localQueue.close()
+                localNotifications.cancel()
+                localScope.cancel()
+                if (error is CancellationException) {
+                    retire(generation, TransportState.Closed, DisconnectCause.REQUESTED)
+                    throw error
+                }
+                val cause = if (error is SecurityException) DisconnectCause.PERMISSION_DENIED
+                    else DisconnectCause.TRANSPORT_ERROR
+                failOpen(generation, TransportFailure(cause, error.message))
                 return
             }
 
-            synchronized(lifecycleLock) {
-                activeGeneration = generation
-                queue = localQueue
-                notificationChannel = localNotifications
-                scope = localScope
-                client = localClient
-                localScope.launch {
-                    for (value in localNotifications) _incoming.emit(value)
+            val accepted = synchronized(lifecycleLock) {
+                if (activeGeneration != generation) false else {
+                    queue = localQueue
+                    notificationChannel = localNotifications
+                    scope = localScope
+                    client = localClient
+                    true
                 }
             }
-            localClient.setCallback { event ->
-                handleCallback(generation, localQueue, localNotifications, event)
+            if (!accepted) {
+                localQueue.close()
+                localNotifications.cancel()
+                localScope.cancel()
+                localClient.close()
+                return
+            }
+            localScope.launch {
+                for (value in localNotifications) {
+                    if (!deliver(generation, value)) break
+                }
             }
 
             try {
+                localClient.setCallback { event ->
+                    handleCallback(generation, localQueue, localNotifications, event)
+                }
                 val connected = localQueue.execute(
                     operation = "connect",
                     start = { localClient.connect(generation) },
@@ -149,13 +159,13 @@ class GattTransport(
                     }
                     when (mtuResult) {
                         is GattOperationResult.Success ->
-                            _maxWriteSize.value = payloadSize(mtuResult.value)
+                            updateWriteSize(generation, payloadSize(mtuResult.value))
                         is GattOperationResult.Failure -> {
                             if (spec.mtuFailurePolicy == GattMtuFailurePolicy.FAIL_CONNECTION) {
                                 failOperation(generation, mtuResult.failure)
                                 return
                             }
-                            _maxWriteSize.value = initialWriteSize()
+                            updateWriteSize(generation, initialWriteSize())
                         }
                     }
                 }
@@ -191,6 +201,7 @@ class GattTransport(
                             step.mode,
                         )
                         is GattPreparationStep.ReadWritableLength -> readWritableLength(
+                            generation,
                             localClient,
                             localQueue,
                             step.characteristicUuid,
@@ -208,12 +219,11 @@ class GattTransport(
                 )
                 if (!requireOpenSuccess(generation, subscribed)) return
 
-                if (activeGeneration == generation) _state.value = TransportState.Open
-            } catch (cancelled: CancellationException) {
-                if (activeGeneration == generation) {
-                    tearDown(DisconnectCause.REQUESTED, requested = true)
-                    _state.value = TransportState.Closed
+                synchronized(lifecycleLock) {
+                    if (activeGeneration == generation) _state.value = TransportState.Open
                 }
+            } catch (cancelled: CancellationException) {
+                retire(generation, TransportState.Closed, DisconnectCause.REQUESTED)
                 throw cancelled
             } catch (error: SecurityException) {
                 failOpen(
@@ -233,86 +243,86 @@ class GattTransport(
      * Reads the configured RX characteristic and also publishes the exact bytes
      * to [incoming], matching notification delivery semantics.
      */
-    suspend fun read(): GattReadResult = ioMutex.withLock {
-        val localClient = client
-        val localQueue = queue
-        if (_state.value !is TransportState.Open || localClient == null || localQueue == null) {
-            return@withLock GattReadResult.Rejected(closedFailure())
-        }
-        val result = try {
-            localQueue.execute(
-                operation = "readCharacteristic",
-                start = {
-                    localClient.readCharacteristic(
-                        spec.serviceUuid,
-                        spec.rxCharacteristicUuid,
-                    )
-                },
-            ) { event ->
-                (event as? GattCallbackEvent.CharacteristicRead)
-                    ?.takeIf { it.characteristicUuid.uuidEquals(spec.rxCharacteristicUuid) }
-                    ?.let {
-                        gattStatusResult(
-                            "readCharacteristic",
-                            it.status,
-                            it.value.copyOf(),
-                        )
-                    }
-            }
-        } catch (error: SecurityException) {
-            return@withLock GattReadResult.Rejected(
-                TransportFailure(DisconnectCause.PERMISSION_DENIED, error.message),
-            )
-        }
-        when (result) {
-            is GattOperationResult.Success -> {
-                _incoming.emit(result.value)
-                GattReadResult.Read(result.value)
-            }
-            is GattOperationResult.Failure -> {
-                if (result.failure.kind.isFatal) failActiveOperation(result.failure)
-                GattReadResult.Rejected(result.failure.toTransportFailure())
-            }
-        }
-    }
-
-    override suspend fun write(bytes: ByteArray): TransportWriteResult = ioMutex.withLock {
-        if (bytes.isEmpty()) return@withLock TransportWriteResult.Written
-        val localClient = client
-        val localQueue = queue
-        if (_state.value !is TransportState.Open || localClient == null || localQueue == null) {
-            return@withLock TransportWriteResult.Rejected(closedFailure())
-        }
-
-        val max = _maxWriteSize.value
-        if (bytes.size > max && spec.chunkPolicy == GattChunkPolicy.REJECT_OVERSIZED) {
-            return@withLock TransportWriteResult.Rejected(
-                TransportFailure(
-                    DisconnectCause.TRANSPORT_ERROR,
-                    "write size ${bytes.size} exceeds GATT writable length $max",
-                ),
-            )
-        }
-        val chunks = bytes.asList().chunked(max).map { it.toByteArray() }
-        for (chunk in chunks) {
+    suspend fun read(): GattReadResult {
+        val (generation, localClient, localQueue) = openResources()
+            ?: return GattReadResult.Rejected(closedFailure())
+        return ioMutex.withLock {
+            if (activeGeneration != generation) return@withLock GattReadResult.Rejected(closedFailure())
             val result = try {
-                writeChunk(localClient, localQueue, chunk)
+                localQueue.execute(
+                    operation = "readCharacteristic",
+                    start = {
+                        localClient.readCharacteristic(
+                            spec.serviceUuid,
+                            spec.rxCharacteristicUuid,
+                        )
+                    },
+                ) { event ->
+                    (event as? GattCallbackEvent.CharacteristicRead)
+                        ?.takeIf { it.characteristicUuid.uuidEquals(spec.rxCharacteristicUuid) }
+                        ?.let {
+                            gattStatusResult(
+                                "readCharacteristic",
+                                it.status,
+                                it.value.copyOf(),
+                            )
+                        }
+                }
             } catch (error: SecurityException) {
-                return@withLock TransportWriteResult.Rejected(
+                return@withLock GattReadResult.Rejected(
                     TransportFailure(DisconnectCause.PERMISSION_DENIED, error.message),
                 )
             }
-            if (result is GattOperationResult.Failure) {
-                if (result.failure.kind.isFatal) failActiveOperation(result.failure)
-                return@withLock TransportWriteResult.Rejected(result.failure.toTransportFailure())
+            when (result) {
+                is GattOperationResult.Success -> {
+                    if (deliver(generation, result.value)) GattReadResult.Read(result.value)
+                    else GattReadResult.Rejected(closedFailure())
+                }
+                is GattOperationResult.Failure -> {
+                    if (result.failure.kind.isFatal) failOperation(generation, result.failure)
+                    GattReadResult.Rejected(result.failure.toTransportFailure())
+                }
             }
         }
-        TransportWriteResult.Written
+    }
+
+    override suspend fun write(bytes: ByteArray): TransportWriteResult {
+        if (bytes.isEmpty()) return TransportWriteResult.Written
+        val (generation, localClient, localQueue, max) = openResources()
+            ?: return TransportWriteResult.Rejected(closedFailure())
+        return ioMutex.withLock {
+            if (bytes.size > max && spec.chunkPolicy == GattChunkPolicy.REJECT_OVERSIZED) {
+                return@withLock TransportWriteResult.Rejected(
+                    TransportFailure(
+                        DisconnectCause.TRANSPORT_ERROR,
+                        "write size ${bytes.size} exceeds GATT writable length $max",
+                    ),
+                )
+            }
+            val chunks = bytes.asList().chunked(max).map { it.toByteArray() }
+            for (chunk in chunks) {
+                if (activeGeneration != generation) {
+                    return@withLock TransportWriteResult.Rejected(closedFailure())
+                }
+                val result = try {
+                    writeChunk(localClient, localQueue, chunk)
+                } catch (error: SecurityException) {
+                    return@withLock TransportWriteResult.Rejected(
+                        TransportFailure(DisconnectCause.PERMISSION_DENIED, error.message),
+                    )
+                }
+                if (result is GattOperationResult.Failure) {
+                    if (result.failure.kind.isFatal) failOperation(generation, result.failure)
+                    return@withLock TransportWriteResult.Rejected(result.failure.toTransportFailure())
+                }
+            }
+            if (activeGeneration == generation) TransportWriteResult.Written
+            else TransportWriteResult.Rejected(closedFailure())
+        }
     }
 
     override suspend fun close(cause: DisconnectCause) {
-        tearDown(cause, requested = true)
-        _state.value = TransportState.Closed
+        retire(null, TransportState.Closed, cause)
     }
 
     private suspend fun writeChunk(
@@ -369,11 +379,16 @@ class GattTransport(
         event: GattCallbackEvent,
     ) {
         if (event.generationId != generation || activeGeneration != generation) return
+        if (event is GattCallbackEvent.ConnectionStateChanged && event.state == GattLinkState.DISCONNECTED) {
+            failOpen(generation, TransportFailure(event.disconnectCause, "GATT disconnected", event.status))
+            return
+        }
         if (
             event is GattCallbackEvent.Notification &&
             isIncomingCharacteristic(event.characteristicUuid)
         ) {
-            localNotifications.trySend(event.value.copyOf())
+            val offered = localNotifications.trySend(event.value.copyOf())
+            if (offered.isFailure && !offered.isClosed) overflow(generation, "notification queue")
             return
         }
         if (
@@ -386,20 +401,9 @@ class GattTransport(
             // events would grow the operation queue without bound.
             return
         }
-        localQueue.offer(event)
-        if (
-            event is GattCallbackEvent.ConnectionStateChanged &&
-            event.state == GattLinkState.DISCONNECTED &&
-            _state.value is TransportState.Open
-        ) {
-            failOpen(
-                generation,
-                TransportFailure(
-                    event.disconnectCause,
-                    "GATT disconnected",
-                    event.status,
-                ),
-            )
+        if (!localQueue.offer(event)) {
+            overflow(generation, "callback queue")
+            return
         }
     }
 
@@ -478,6 +482,7 @@ class GattTransport(
     }
 
     private suspend fun readWritableLength(
+        generation: Long,
         localClient: GattClient,
         localQueue: GattOperationQueue,
         characteristicUuid: String,
@@ -505,7 +510,7 @@ class GattTransport(
                         ),
                     )
                 } else {
-                    _maxWriteSize.value = minOf(_maxWriteSize.value, writableLength)
+                    updateWriteSize(generation, writableLength, clamp = true)
                     GattOperationResult.Success(Unit)
                 }
             }
@@ -526,32 +531,40 @@ class GattTransport(
         failOpen(generation, failure.toTransportFailure())
     }
 
-    private fun failActiveOperation(failure: GattOperationFailure) {
-        val generation = activeGeneration
-        if (
-            generation != NO_GENERATION &&
-            _state.value !is TransportState.Closed &&
-            _state.value !is TransportState.Failed
-        ) {
-            failOperation(generation, failure)
+    private fun openResources(): OpenResources? = synchronized(lifecycleLock) {
+        if (_state.value !is TransportState.Open) return null
+        OpenResources(activeGeneration, client ?: return null, queue ?: return null, _maxWriteSize.value)
+    }
+
+    private fun updateWriteSize(generation: Long, size: Int, clamp: Boolean = false) {
+        synchronized(lifecycleLock) {
+            if (activeGeneration != generation) return
+            _maxWriteSize.value = if (clamp) minOf(_maxWriteSize.value, size) else size
         }
     }
 
-    private fun failOpen(generation: Long, failure: TransportFailure) {
-        if (activeGeneration != generation && activeGeneration != NO_GENERATION) return
-        // A failed operation can leave Android's GATT client logically connected
-        // even though this transport is no longer usable. Explicitly disconnect
-        // before close so a following generation cannot overlap that client.
-        tearDown(failure.cause, requested = true)
-        _state.value = TransportState.Failed(failure)
+    private fun deliver(generation: Long, value: ByteArray): Boolean {
+        synchronized(lifecycleLock) {
+            if (activeGeneration != generation) return false
+            if (_incoming.tryEmit(value)) return true
+        }
+        overflow(generation, "incoming data")
+        return false
     }
 
-    private fun tearDown(cause: DisconnectCause, requested: Boolean) {
+    private fun overflow(generation: Long, source: String) =
+        failOpen(generation, TransportFailure(DisconnectCause.TRANSPORT_ERROR, "GATT $source overflow"))
+
+    private fun failOpen(generation: Long, failure: TransportFailure) =
+        retire(generation, TransportState.Failed(failure), failure.cause)
+
+    private fun retire(generation: Long?, terminal: TransportState, cause: DisconnectCause) {
         val oldClient: GattClient?
         val oldQueue: GattOperationQueue?
         val oldScope: CoroutineScope?
         val oldNotifications: Channel<ByteArray>?
         synchronized(lifecycleLock) {
+            if (generation != null && activeGeneration != generation) return
             activeGeneration = NO_GENERATION
             oldClient = client
             oldQueue = queue
@@ -561,13 +574,24 @@ class GattTransport(
             queue = null
             scope = null
             notificationChannel = null
+            _state.value = terminal
         }
         oldQueue?.close()
-        oldNotifications?.close()
-        if (requested && cause != DisconnectCause.LINK_LOST) oldClient?.disconnect()
-        oldClient?.close()
+        oldNotifications?.cancel()
         oldScope?.cancel()
+        try {
+            if (cause != DisconnectCause.LINK_LOST) oldClient?.disconnect()
+        } finally {
+            oldClient?.close()
+        }
     }
+
+    private data class OpenResources(
+        val generation: Long,
+        val client: GattClient,
+        val queue: GattOperationQueue,
+        val maxWriteSize: Int,
+    )
 
     private fun initialWriteSize(): Int =
         minOf(DEFAULT_ATT_PAYLOAD, spec.writableLength ?: DEFAULT_ATT_PAYLOAD)

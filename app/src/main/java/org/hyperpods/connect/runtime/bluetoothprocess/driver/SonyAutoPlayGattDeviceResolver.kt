@@ -21,20 +21,19 @@ internal class SonyAutoPlayGattDeviceResolver(
     context: Context,
     private val discoveryTimeoutMillis: Long = DEFAULT_DISCOVERY_TIMEOUT_MS,
 ) : AndroidGattDeviceResolver {
-    private val scanner = context.applicationContext
-        .getSystemService(BluetoothManager::class.java)
-        .adapter
-        .bluetoothLeScanner
+    private val scanner by lazy {
+        context.applicationContext.getSystemService(BluetoothManager::class.java).adapter.bluetoothLeScanner
+    }
 
     @SuppressLint("MissingPermission")
     override suspend fun resolve(
         connectedDevices: List<BluetoothDevice>,
         spec: TransportSpec.Gatt,
     ): BluetoothDevice? {
+        if (!spec.serviceUuid.equals(AUTO_PLAY_SERVICE_UUID, ignoreCase = true)) return null
         val fallback = connectedDevices.getOrNull(
             selectSonyFallbackIndex(connectedDevices.map(BluetoothDevice::getType)),
         ) ?: return null
-        if (!spec.serviceUuid.equals(AUTO_PLAY_SERVICE_UUID, ignoreCase = true)) return fallback
         val activeScanner = scanner ?: return fallback
 
         val identityHashes = connectedDevices

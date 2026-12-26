@@ -14,11 +14,6 @@ import android.graphics.BitmapFactory
 import android.graphics.drawable.Icon
 import android.os.Bundle
 import com.xzakota.hyper.notification.focus.FocusNotification
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.launch
 import org.hyperpods.connect.utils.FocusIslandUtil
 import org.hyperpods.connect.utils.PodImageLoader
 import org.hyperpods.connect.utils.SystemApisUtils
@@ -27,31 +22,17 @@ import org.hyperpods.connect.utils.SystemApisUtils.notifyAsUser
 import org.hyperpods.connect.config.ConfigManager
 import org.hyperpods.connect.integration.HeadphoneBatteryPresentation
 import org.hyperpods.connect.ipc.HeadphoneActionContract
+import org.hyperpods.connect.ipc.HeadphoneCommandTarget
 import org.hyperpods.connect.R
-import org.hyperpods.connect.integration.HyperOsHeadphoneAdapter
 import org.hyperpods.connect.integration.NotificationBatteryComponent
-import org.hyperpods.connect.integration.toIntegrationState
 import org.hyperpods.connect.integration.toNotificationProjection
 import org.hyperpods.connect.ipc.IpcSenderPolicy
 import org.hyperpods.connect.ipc.isSentFrom
-import org.hyperpods.connect.ui.state.HeadphoneUiStore
-import moe.chenxy.headphones.core.feature.FeatureId
 
 @SuppressLint("MissingPermission")
 object MiBluetoothToastHook : HookContext() {
 
-    // ANC 模式本地缓存，用于循环切换和状态同步（1=关 2=降噪 3=通透 4=自适应）
-    // 从统一 snapshot 状态同步，避免依赖旧 ANC 广播。
-    private var localAncMode = 1
-    private val stateScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-
     override fun onHook() {
-        stateScope.launch {
-            HeadphoneUiStore.state.collect { state ->
-                state.toIntegrationState().anc?.let { localAncMode = it }
-            }
-        }
-
         fun deleteIntent(context: Context, bluetoothDevice: BluetoothDevice): PendingIntent? {
             val intent = Intent("com.android.bluetooth.headset.notification.cancle")
             intent.putExtra("android.bluetooth.device.extra.DEVICE", bluetoothDevice)
@@ -64,7 +45,7 @@ object MiBluetoothToastHook : HookContext() {
         }
 
         @SuppressLint("WrongConstant")
-        fun createPodsNotification(bluetoothDevice: BluetoothDevice?, context: Context, batteryParams: HeadphoneBatteryPresentation) {
+        fun createPodsNotification(bluetoothDevice: BluetoothDevice?, context: Context, batteryParams: HeadphoneBatteryPresentation, target: HeadphoneCommandTarget) {
             val miheadset_notification_Disconnect = context.resources.getIdentifier("miheadset_notification_Disconnect", "string", "com.xiaomi.bluetooth")
             val system_notification_accent_color = context.resources.getIdentifier("system_notification_accent_color", "color", "android")
             if (bluetoothDevice == null) {
@@ -117,7 +98,8 @@ object MiBluetoothToastHook : HookContext() {
                 // 循环切换降噪模式，指定 package 确保广播路由到 com.android.bluetooth 进程
                 val ancCycleIntent = Intent(HeadphoneActionContract.ACTION_CYCLE_ANC)
                 ancCycleIntent.setPackage("com.android.bluetooth")
-                ancCycleIntent.setIdentifier("BTHeadset$address")
+                ancCycleIntent.setIdentifier(target.intentIdentifier())
+                target.writeTo(ancCycleIntent)
                 ancCycleIntent.putExtra("device_name", notificationTitle)
                 val headsetBitmap = PodImageLoader.loadNotificationBitmap(context, prefs, address)
                     ?: BitmapFactory.decodeResource(moduleContext.resources, R.drawable.img_box)
@@ -255,12 +237,7 @@ object MiBluetoothToastHook : HookContext() {
 
                     val broadcastReceiver = object : BroadcastReceiver() {
                         override fun onReceive(p0: Context?, p1: Intent?) {
-                            val allowedSenders = if (p1?.action == HeadphoneActionContract.ACTION_CYCLE_ANC) {
-                                IpcSenderPolicy.xiaomiBluetoothOnly
-                            } else {
-                                IpcSenderPolicy.bluetoothOnly
-                            }
-                            if (!isSentFrom(allowedSenders)) return
+                            if (!isSentFrom(IpcSenderPolicy.bluetoothOnly)) return
                             if (p1?.action == "org.hyperpods.connect.action.sendstrongtoast") {
                                 if (ConfigManager.islandMode() != ConfigManager.ISLAND_MODE_MODULE) {
                                     Log.d("HyperPodsConnect", "skip module island mode=${ConfigManager.islandMode()}")
@@ -279,31 +256,12 @@ object MiBluetoothToastHook : HookContext() {
                                     HeadphoneBatteryPresentation::class.java,
                                 ) ?: return
                                 val device = p1.getParcelableExtra("device", BluetoothDevice::class.java)
-                                createPodsNotification(device, context, batteryParams)
+                                val target = HeadphoneCommandTarget.readFrom(p1)?.takeIf { it.isValid } ?: return
+                                createPodsNotification(device, context, batteryParams, target)
                             } else if (p1?.action == "org.hyperpods.connect.action.cancelpodsnotification") {
                                 val device = p1.getParcelableExtra("device", BluetoothDevice::class.java) as BluetoothDevice
                                 FocusIslandUtil.cancelBatteryIsland(context)
                                 cancelNotification(device, context)
-                            } else if (p1?.action == HeadphoneActionContract.ACTION_CYCLE_ANC) {
-                                val noiseControl = HyperOsHeadphoneAdapter.state
-                                    .feature(FeatureId.NOISE_CONTROL.name)
-                                if (noiseControl?.writable != true) {
-                                    Log.w("HyperPodsConnect", "ignore ANC cycle without writable capability")
-                                    return
-                                }
-                                val adaptiveSupported = HyperOsHeadphoneAdapter.state
-                                    .feature(FeatureId.NOISE_CONTROL.name)
-                                    ?.options?.any { it.value == "ADAPTIVE" } == true
-                                val cycle = if (adaptiveSupported) {
-                                    listOf(2, 4, 3, 1)
-                                } else {
-                                    listOf(2, 3, 1)
-                                }
-                                val currentIndex = cycle.indexOf(if (localAncMode in 5..8) 2 else localAncMode)
-                                localAncMode = cycle[(currentIndex + 1).floorMod(cycle.size)]
-                                p0?.let {
-                                    HyperOsHeadphoneAdapter.setNoiseControl(it, localAncMode)
-                                }
                             }
                         }
                     }
@@ -311,11 +269,9 @@ object MiBluetoothToastHook : HookContext() {
                     val intentFilter = IntentFilter("org.hyperpods.connect.action.sendstrongtoast")
                     intentFilter.addAction("org.hyperpods.connect.action.updatepodsnotification")
                     intentFilter.addAction("org.hyperpods.connect.action.cancelpodsnotification")
-                    intentFilter.addAction(HeadphoneActionContract.ACTION_CYCLE_ANC)
                     context.registerReceiver(broadcastReceiver, intentFilter,
                         Context.RECEIVER_EXPORTED)
         }
     }
 
-    private fun Int.floorMod(divisor: Int): Int = ((this % divisor) + divisor) % divisor
 }

@@ -10,6 +10,8 @@ import moe.chenxy.headphones.core.operation.OperationResult
 import moe.chenxy.headphones.core.operation.RequestId
 import moe.chenxy.headphones.core.session.SessionState
 import moe.chenxy.headphones.engine.HeadphoneSnapshot
+import moe.chenxy.headphones.engine.SessionTarget
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -17,6 +19,7 @@ import org.junit.Test
 
 class OperationTerminalSnapshotTest {
     private val deviceId = DeviceId("device:test")
+    private val target = SessionTarget(deviceId, 7)
     private val command = FeatureCommand.SetLowLatency(true)
     private val requestId = RequestId("ipc-request")
 
@@ -34,9 +37,9 @@ class OperationTerminalSnapshotTest {
             operation = operation(OperationPhase.READ_BACK_CONFIRMED),
         )
 
-        assertFalse(accepted.matchesTerminalOperation(7, result))
-        assertFalse(wrongGeneration.matchesTerminalOperation(7, result))
-        assertTrue(terminal.matchesTerminalOperation(7, result))
+        assertFalse(accepted.matchesTerminalOperation(target, result))
+        assertFalse(wrongGeneration.matchesTerminalOperation(target, result))
+        assertTrue(terminal.matchesTerminalOperation(target, result))
     }
 
     @Test
@@ -49,7 +52,7 @@ class OperationTerminalSnapshotTest {
             "rejected",
         )
 
-        val fallback = base.withTerminalOperation(command, result, clockMillis = 50)
+        val fallback = base.withTerminalOperation(target, command, result, clockMillis = 50)!!
 
         assertTrue(fallback.emittedAtMillis > base.emittedAtMillis)
         assertEquals(requestId, fallback.lastOperation?.requestId)
@@ -57,6 +60,21 @@ class OperationTerminalSnapshotTest {
         assertEquals(FailureReason.DEVICE_REJECTED, fallback.lastOperation?.failure)
         assertEquals("rejected", fallback.lastOperation?.detail)
         assertEquals(fallback.emittedAtMillis, fallback.lastOperation?.atMillis)
+    }
+
+    @Test
+    fun `replacement never supplies a refresh reply or terminal fallback`() {
+        val result = OperationResult.failed(requestId, FailureReason.GENERATION_INVALIDATED)
+        val original = snapshot()
+        for (replacement in listOf(
+            original.copy(deviceId = DeviceId("device:replacement")),
+            snapshot(generationId = 8),
+            original.copy(connection = SessionState.Idle(deviceId, 7)),
+        )) {
+            assertFalse(replacement.matchesSessionTarget(target))
+            assertFalse(replacement.matchesTerminalOperation(target, result))
+            assertNull(replacement.withTerminalOperation(target, command, result, clockMillis = 110))
+        }
     }
 
     private fun snapshot(
