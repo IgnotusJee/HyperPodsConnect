@@ -50,7 +50,7 @@ jobs:
             :protocol:oppo:test \
             :protocol:sony:test \
             :transport:android:testDebugUnitTest \
-            :app:testDebugUnitTest \
+            :app:test \
             :app:lintDebug \
             :transport:android:compileDebugAndroidTestKotlin \
             :app:compileDebugAndroidTestKotlin \

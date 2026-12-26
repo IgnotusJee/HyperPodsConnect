@@ -14,3 +14,25 @@ plugins {
 tasks.register<Delete>("clean") {
     delete(layout.buildDirectory)
 }
+
+// Check the resolved production graphs, including dependencies introduced transitively.
+configure(listOf(project(":core"), project(":transport:android"))) {
+    val sharedModule = path
+    val allowedProjects = if (sharedModule == ":core") setOf(":core") else setOf(sharedModule, ":core")
+    val productionClasspaths = listOf("compileClasspath", "runtimeClasspath",
+        "debugCompileClasspath", "debugRuntimeClasspath", "releaseCompileClasspath", "releaseRuntimeClasspath")
+    configurations.matching { it.name in productionClasspaths }.configureEach {
+        incoming.afterResolve {
+            val forbidden = resolutionResult.allComponents.map { it.id }.filter { id ->
+                when (id) {
+                    is ProjectComponentIdentifier -> id.projectPath !in allowedProjects
+                    is ModuleComponentIdentifier -> id.group !in setOf(
+                        "org.jetbrains.kotlin", "org.jetbrains.kotlinx", "org.jetbrains",
+                    )
+                    else -> true
+                }
+            }
+            check(forbidden.isEmpty()) { "$sharedModule has non-portable dependencies on $path: $forbidden" }
+        }
+    }
+}

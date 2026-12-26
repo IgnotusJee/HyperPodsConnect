@@ -1,3 +1,9 @@
+import com.android.build.api.artifact.SingleArtifact
+import com.android.build.api.variant.HostTestBuilder
+import java.util.zip.ZipFile
+import javax.xml.parsers.DocumentBuilderFactory
+import org.w3c.dom.Element
+
 plugins {
     alias(libs.plugins.agp.app)
     alias(libs.plugins.lsplugin.apksign)
@@ -133,4 +139,48 @@ dependencies {
 // two from drifting apart. AGP exposes source sets through its own extension.
 android.sourceSets.getByName("test") {
     resources.srcDir(rootProject.file("testdata"))
+}
+
+// The raw protocol gate must run against the compiled release variant.
+androidComponents.beforeVariants(androidComponents.selector().withBuildType("release")) {
+    it.hostTests.getValue(HostTestBuilder.UNIT_TEST_TYPE).enable = true
+}
+
+androidComponents.onVariants { variant ->
+    val manifest = variant.artifacts.get(SingleArtifact.MERGED_MANIFEST)
+    val apks = variant.artifacts.get(SingleArtifact.APK)
+    val variantName = variant.name.replaceFirstChar(Char::uppercaseChar)
+    val verify = tasks.register("verify${variantName}Packaging") {
+        inputs.file(manifest)
+        inputs.dir(apks)
+        doLast {
+            val androidNamespace = "http://schemas.android.com/apk/res/android"
+            val xml = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+                .newDocumentBuilder().parse(manifest.get().asFile)
+            val applicationId = "org.hyperpods.connect"
+            check(xml.documentElement.getAttribute("package") == applicationId)
+            val providers = xml.getElementsByTagName("provider")
+            val imageProvider = (0 until providers.length).map { providers.item(it) as Element }.single {
+                it.getAttributeNS(androidNamespace, "authorities") == "$applicationId.podimages"
+            }
+            check(imageProvider.getAttributeNS(androidNamespace, "name") == "$applicationId.config.PodImageProvider")
+            check(imageProvider.getAttributeNS(androidNamespace, "exported") == "true")
+            check(imageProvider.getAttributeNS(androidNamespace, "grantUriPermissions") == "false")
+            val packages = xml.getElementsByTagName("package")
+            check((0 until packages.length).none {
+                (packages.item(it) as Element).getAttributeNS(androidNamespace, "name") == "com.heytap.headset"
+            })
+
+            val apk = apks.get().asFile.listFiles().orEmpty().single { it.extension == "apk" }
+            ZipFile(apk).use { zip ->
+                val scope = checkNotNull(zip.getEntry("META-INF/xposed/scope.list")) { "Missing LSPosed scope" }
+                val targets = zip.getInputStream(scope).bufferedReader().use { it.readLines() }
+                    .map(String::trim).filter(String::isNotEmpty).toSet()
+                check(targets == setOf(
+                    "com.android.bluetooth", "com.android.settings", "com.milink.service", "com.xiaomi.bluetooth",
+                )) { "Unexpected LSPosed scope in ${apk.name}: $targets" }
+            }
+        }
+    }
+    tasks.matching { it.name == "assemble$variantName" }.configureEach { dependsOn(verify) }
 }

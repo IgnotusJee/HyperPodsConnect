@@ -11,9 +11,9 @@
 | --- | --- | --- |
 | OPPO Enco Air5s / 163.163.102 / Classic SPP | 握手、电量、佩戴与 ANC 报告。ANC、内置 EQ、低延迟和空间声开关有可逆回读。自定义 EQ 临时槽创建、编辑、重命名和删除均有回读，用户槽保留，重连后无测试槽残留。历史 MiLink 空间音频能力为只读，独立的空间声开关可写。 | [设备抓包](../testdata/fixtures/oppo/device-capture/)、[OPPO 基线](archive/PHASE0_OPPO_BASELINE.md)、[EQ 恢复](archive/PHASE14_CUSTOM_EQ.md)、[HyperOS 3 实机回归](reverse-engineering/HYPEROS3_ROM_API_ANALYSIS.md) |
 | Sony WH-1000XM4 / 2.5.1 / MDR v1 Classic SPP | 握手和电量。NC/ASM 含全效果关闭、环境声等级、NORMAL/VOICE、受支持 EQ 预设，以及活动自定义曲线的最小改动均有回读与恢复。NC/ASM 连接控制循环 20/20。 | [设备抓包](../testdata/fixtures/sony/device-capture/wh-1000xm4-2.5.1/)、[SPP 只读](archive/PHASE8_SONY_CLASSIC_SPP_READONLY.md)、[SPP 控制](archive/PHASE13_SONY_SPP_CONTROLS.md)、[EQ 恢复](archive/PHASE14_CUSTOM_EQ.md) |
-| Sony LinkBuds S / 4.2.1 / Tandem v2 BLE GATT | 两台 Android 16 / HyperOS 手机验证握手和电量。NC/ASM 三态、环境声等级 1–20、NORMAL/VOICE、12 个官方 EQ 预设及活动自定义曲线均有回读与恢复。LE Audio 开启时，主会话保持 Ready，佩戴辅助通道未取得有效状态，佩戴保持未知。 | [设备抓包](../testdata/fixtures/sony/device-capture/linkbuds-s-4.2.1/)、[GATT 双机记录](archive/PHASE9_SONY_BLE_GATT_READONLY.md)、[可逆控制](archive/PHASE10_SONY_REVERSIBLE_CONTROLS.md)、[EQ 恢复](archive/PHASE14_CUSTOM_EQ.md)、[佩戴记录](archive/SONY_WEARING_DETECTION.md) |
+| Sony LinkBuds S / 4.2.1 / Tandem v2 BLE GATT | 两台 Android 16 / HyperOS 手机验证握手和电量。NC/ASM 三态、NORMAL/VOICE、12 个官方 EQ 预设及活动自定义曲线均有回读与恢复。环境声支持 1–20 级，实测回读等级为 1、10、11、20，并恢复至初始等级 10。LE Audio 开启时，主会话保持 Ready，佩戴辅助通道未取得有效状态，佩戴保持未知。 | [设备抓包](../testdata/fixtures/sony/device-capture/linkbuds-s-4.2.1/)、[GATT 双机记录](archive/PHASE9_SONY_BLE_GATT_READONLY.md)、[可逆控制](archive/PHASE10_SONY_REVERSIBLE_CONTROLS.md)、[EQ 恢复](archive/PHASE14_CUSTOM_EQ.md)、[佩戴记录](archive/SONY_WEARING_DETECTION.md) |
 
-历史展示验证覆盖三款耳机的官方图片缓存与 Settings 显示、Air5s 的 MiLink 卡片和官方岛，以及 LinkBuds S 的 MiLink 快照恢复和单次解锁亮屏连接弹窗。LinkBuds S 的 MiLink 最终卡片渲染与详情点击，以及跨设备弹窗、锁屏、横屏、通话和快速重连矩阵仍待闭环。见[图片记录](archive/PHASE15_DEVICE_ARTWORK.md)、[HyperOS 3 实机回归](reverse-engineering/HYPEROS3_ROM_API_ANALYSIS.md)和 [MiLink 与弹窗记录](archive/PHASE16_MILINK_POPUP.md)。
+历史展示验证覆盖三款耳机的官方图片缓存与 Settings 显示、Air5s 的 MiLink 卡片和官方岛，以及 LinkBuds S 的单次解锁亮屏连接弹窗。LinkBuds S 的快照已送达 MiLink，单独重启 MiLink 时蓝牙连接与 Ready 会话均保持；重启后的快照恢复、最终卡片渲染与详情点击仍待验证。跨设备弹窗、锁屏、横屏、通话和快速重连矩阵仍待闭环。见[图片记录](archive/PHASE15_DEVICE_ARTWORK.md)、[HyperOS 3 实机回归](reverse-engineering/HYPEROS3_ROM_API_ANALYSIS.md)和 [MiLink 与弹窗记录](archive/PHASE16_MILINK_POPUP.md)。
 
 ## v2 Phase 1–2 离线证据
 

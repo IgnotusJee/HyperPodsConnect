@@ -184,6 +184,7 @@ class CurrentOppoBehaviorRegressionTest {
 
         val spatialSwitchEcho = message(hex("AA 09 00 00 03 84 37 02 00 1B 01"))
         assertArrayEquals(byteArrayOf(OppoFeature.SPATIAL_SOUND_SWITCH.toByte(), 1), spatialSwitchEcho.payload)
+        assertEquals(false, OppoSwitchSetParser.accepted(spatialSwitchEcho))
         assertTrue(OppoSpatialFeature.parse(spatialSwitchEcho).isEmpty())
 
         assertEquals(

@@ -90,23 +90,7 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
             addAction(HeadphoneIpcContract.ACTION_HEADPHONE_COMMAND)
         }, Context.RECEIVER_EXPORTED)
         collectHostSnapshots(scope, manager.snapshot, publish = { publishSnapshot(it) }) { value ->
-            val failure = value.connection as? SessionState.Failed
-            Log.d(
-                "HyperPodsConnect-Engine",
-                "snapshot generation=${value.generationId} " +
-                    "vendor=${value.profile?.vendorId?.value} " +
-                    "transport=${value.profile?.transport} " +
-                    "connection=${value.connection::class.simpleName.orEmpty()} compatibility=" +
-                    "${value.profile?.compatibilityLevel} model=${value.profile?.model} " +
-                    "firmware=${value.state.firmware ?: value.profile?.firmware} " +
-                    "batteries=${value.state.batteries}" +
-                    if (failure == null) {
-                        ""
-                    } else {
-                        " failure=${failure.category}/${failure.cause}" +
-                            " detail=${failure.detail?.redactBluetoothAddresses()}"
-                    },
-            )
+            Log.d("HyperPodsConnect-Engine", snapshotLogMessage(value))
             if (!isCurrentSnapshot(value)) return@collectHostSnapshots
             attachVendorEvents(value)
             // Notification and island effects consume the brand-neutral snapshot.
@@ -349,12 +333,25 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
         )
     }
 
-    private fun String.redactBluetoothAddresses(): String =
-        replace(BLUETOOTH_ADDRESS_PATTERN, "<redacted-address>")
+}
 
-    private val BLUETOOTH_ADDRESS_PATTERN =
-        Regex("(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
+private val BLUETOOTH_ADDRESS_PATTERN = Regex("(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
 
+internal fun snapshotLogMessage(value: HeadphoneSnapshot): String {
+    val failure = value.connection as? SessionState.Failed
+    return "snapshot generation=${value.generationId} " +
+        "vendor=${value.profile?.vendorId?.value} " +
+        "transport=${value.profile?.transport} " +
+        "connection=${value.connection::class.simpleName.orEmpty()} compatibility=" +
+        "${value.profile?.compatibilityLevel} model=${value.profile?.model} " +
+        "firmware=${value.state.firmware ?: value.profile?.firmware} " +
+        "batteries=${value.state.batteries}" +
+        if (failure == null) {
+            ""
+        } else {
+            " failure=${failure.category}/${failure.cause}" +
+                " detail=${failure.detail?.replace(BLUETOOTH_ADDRESS_PATTERN, "<redacted-address>")}"
+        }
 }
 
 /** The host supplies a supervisor scope so presentation failure cannot cancel publication. */
