@@ -2,6 +2,7 @@ package org.hyperpods.connect.runtime.bluetoothprocess
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -39,6 +40,7 @@ import moe.chenxy.headphones.engine.HeadphoneSessionManager
 import moe.chenxy.headphones.engine.HeadphoneSnapshot
 import moe.chenxy.headphones.engine.SessionTarget
 import moe.chenxy.headphones.engine.SessionRuntimeHost
+import moe.chenxy.headphones.transport.android.AndroidAudioProfileConnections
 import moe.chenxy.headphones.transport.android.AndroidBluetoothTransportFactory
 import org.hyperpods.connect.ipc.CommandResultReply
 import org.hyperpods.connect.ipc.CommandResultStatus
@@ -77,6 +79,7 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
     private val queryReplayGuard = IpcReplayGuard()
     private val commandResults = CommandResultLedger(SystemClock::elapsedRealtime)
     private lateinit var context: Context
+    private lateinit var audioProfiles: AndroidAudioProfileConnections
     private var vendorEventJob: Job? = null
     private var vendorEventGeneration = -1L
 
@@ -86,6 +89,7 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
     fun initialize(context: Context) {
         if (!initialized.compareAndSet(false, true)) return
         this.context = context.applicationContext ?: context
+        audioProfiles = AndroidAudioProfileConnections(this.context)
         this.context.registerReceiver(commandReceiver, IntentFilter().apply {
             addAction(HeadphoneIpcContract.ACTION_HEADPHONE_COMMAND)
         }, Context.RECEIVER_EXPORTED)
@@ -114,7 +118,7 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
     ): Long? {
         initialize(context)
         DefaultDriverCatalog.register(prefs, registry)
-        return manager.connect(candidate(device), request) { vendorId ->
+        return manager.connect(candidate(device, request), request) { vendorId ->
             AndroidBluetoothTransportFactory(
                 this.context,
                 device,
@@ -128,7 +132,7 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
 
     fun canConnectFromProfile(prefs: SharedPreferences, device: BluetoothDevice): Boolean {
         DefaultDriverCatalog.register(prefs, registry)
-        val candidate = candidate(device)
+        val candidate = candidate(device, ConnectionRequest.PROFILE_CONNECTED)
         val match = registry.resolve(candidate) ?: return false
         return DriverRegistry.canConnectFromProfile(match, candidate)
     }
@@ -312,8 +316,14 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
         }
     }
 
-    private fun candidate(device: BluetoothDevice): DeviceCandidate {
+    internal fun candidate(
+        device: BluetoothDevice,
+        request: ConnectionRequest,
+        isProfileConnected: (Int) -> Boolean = { audioProfiles.isConnected(device, it) },
+    ): DeviceCandidate {
         val advertisedUuids = device.uuids?.map { it.uuid.toString() }?.toSet().orEmpty()
+        val bonded = device.bondState == BluetoothDevice.BOND_BONDED
+        val deviceType = device.type
         val identity = DeviceIdentity(
             id = DeviceId.fromAddress(device.address),
             vendorId = null,
@@ -322,17 +332,44 @@ object BluetoothProcessRuntimeHost : SessionRuntimeHost {
         return DeviceCandidate(
             identity = identity,
             displayName = device.name,
-            bonded = device.bondState == BluetoothDevice.BOND_BONDED,
+            bonded = bonded,
             advertisedUuids = advertisedUuids,
-            availableTransports = buildSet {
-                add(TransportKind.CLASSIC_SPP)
-                if (device.bondState == BluetoothDevice.BOND_BONDED) {
-                    add(TransportKind.BLE_GATT)
+            availableTransports = when (request) {
+                ConnectionRequest.AUTOMATIC -> {
+                    if (deviceType == BluetoothDevice.DEVICE_TYPE_LE) emptySet() else setOf(TransportKind.CLASSIC_SPP)
+                }
+                ConnectionRequest.PROFILE_CONNECTED -> setOf(TransportKind.BLE_GATT)
+                ConnectionRequest.EXPLICIT -> {
+                    val leAudioConnected = isProfileConnected(BluetoothProfile.LE_AUDIO)
+                    explicitTransports(
+                        bonded,
+                        deviceType,
+                        leAudioConnected,
+                        classicAudioConnected = !leAudioConnected &&
+                            (isProfileConnected(BluetoothProfile.A2DP) || isProfileConnected(BluetoothProfile.HEADSET)),
+                    )
                 }
             },
         )
     }
 
+}
+
+internal fun explicitTransports(
+    bonded: Boolean,
+    deviceType: Int,
+    leAudioConnected: Boolean,
+    classicAudioConnected: Boolean,
+): Set<TransportKind> {
+    val supportsClassic = deviceType != BluetoothDevice.DEVICE_TYPE_LE
+    return when {
+        leAudioConnected -> if (bonded) setOf(TransportKind.BLE_GATT) else emptySet()
+        classicAudioConnected && supportsClassic -> setOf(TransportKind.CLASSIC_SPP)
+        else -> buildSet {
+            if (supportsClassic) add(TransportKind.CLASSIC_SPP)
+            if (bonded) add(TransportKind.BLE_GATT)
+        }
+    }
 }
 
 private val BLUETOOTH_ADDRESS_PATTERN = Regex("(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")

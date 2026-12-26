@@ -86,13 +86,15 @@ object SonyProfile {
         ambientLevelRange: IntRange? = null,
         transparencyVocalEnhancementSupported: Boolean = false,
     ): DeviceProfile {
-        val noiseControlWritable = noiseControlReadVerified &&
+        // LinkBuds S write/readback evidence covers its BLE GATT route.
+        val allowWrites = initial.transport != TransportKind.CLASSIC_SPP || !model.equals("LinkBuds S", ignoreCase = true)
+        val noiseControlWritable = allowWrites && noiseControlReadVerified &&
             supportsCapabilityGatedNoiseControlWrites(
                 initial.transport,
                 protocolInfo,
                 supportInfo,
             )
-        val equalizerWritable = equalizerReadVerified &&
+        val equalizerWritable = allowWrites && equalizerReadVerified &&
             supportsCapabilityGatedEqualizerWrites(
                 initial.transport,
                 protocolInfo,

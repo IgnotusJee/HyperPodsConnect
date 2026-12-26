@@ -242,6 +242,71 @@ class HeadphoneSessionManagerTest {
     }
 
     @Test
+    fun `same device switches from Classic to GATT and back while compatible duplicates reuse each generation`() =
+        runTest {
+            val provider = FakeProvider()
+            val manager = manager(provider)
+            val classic = candidate("11:22:33:44:55:66")
+            val gatt = classic.copy(availableTransports = setOf(TransportKind.BLE_GATT))
+
+            for ((index, request) in listOf(classic, gatt, classic).withIndex()) {
+                val generation = checkNotNull(manager.connect(request, unusedFactory))
+                assertEquals(index + 1L, generation)
+                assertEquals(request.availableTransports.single(), manager.snapshot.value?.connection?.transport)
+                assertEquals(generation, manager.connect(request, unusedFactory))
+                assertEquals(index + 1, provider.sessions.size)
+            }
+            assertEquals(listOf(DisconnectCause.SUPERSEDED, DisconnectCause.SUPERSEDED, null),
+                provider.sessions.map { it.disconnectCause })
+        }
+
+    @Test
+    fun `same device supersedes an incompatible pending transport reservation in either direction`() = runTest {
+        val classic = candidate("11:22:33:44:55:66")
+        val gatt = classic.copy(availableTransports = setOf(TransportKind.BLE_GATT))
+        for ((first, second) in listOf(classic to gatt, gatt to classic)) {
+            val creation = CompletableDeferred<Unit>()
+            val provider = FakeProvider(creationGate = creation)
+            val manager = manager(provider)
+            val original = async { manager.connect(first, unusedFactory) }
+            runCurrent()
+            assertEquals(1L, manager.connect(first, unusedFactory))
+
+            val replacement = async { manager.connect(second, unusedFactory) }
+            runCurrent()
+            assertEquals(2L, manager.snapshot.value?.generationId)
+            assertEquals(2L, manager.connect(second, unusedFactory))
+            assertEquals(2, provider.sessions.size)
+
+            creation.complete(Unit)
+            assertEquals(1L, original.await())
+            assertEquals(2L, replacement.await())
+            assertEquals(0, provider.sessions.first().connectCount)
+            assertEquals(DisconnectCause.SUPERSEDED, provider.sessions.first().disconnectCause)
+            assertEquals(second.availableTransports.single(), manager.snapshot.value?.connection?.transport)
+            manager.close()
+        }
+    }
+
+    @Test
+    fun `same device switches when the driver match excludes the current transport`() = runTest {
+        val provider = FakeProvider(preferredTransports = { candidate ->
+            if ("gatt-service" in candidate.advertisedUuids) listOf(TransportKind.BLE_GATT)
+            else listOf(TransportKind.CLASSIC_SPP)
+        })
+        val manager = manager(provider)
+        val dual = candidate("11:22:33:44:55:66").copy(
+            availableTransports = setOf(TransportKind.CLASSIC_SPP, TransportKind.BLE_GATT),
+        )
+
+        assertEquals(1L, manager.connect(dual, unusedFactory))
+        val gattMatch = dual.copy(advertisedUuids = setOf("gatt-service"))
+        assertEquals(2L, manager.connect(gattMatch, unusedFactory))
+        assertEquals(TransportKind.BLE_GATT, manager.snapshot.value?.connection?.transport)
+        assertEquals(2L, manager.connect(gattMatch, unusedFactory))
+    }
+
+    @Test
     fun `switching device closes old session before publishing the new one`() = runTest {
         val provider = FakeProvider()
         val manager = manager(provider)
@@ -797,6 +862,7 @@ private class FakeProvider(
     private val creationGate: CompletableDeferred<Unit>? = null,
     private val openGate: CompletableDeferred<Unit>? = null,
     private val closeGate: CompletableDeferred<Unit>? = null,
+    private val preferredTransports: (DeviceCandidate) -> List<TransportKind> = { it.availableTransports.toList() },
 ) : HeadphoneDriverProvider {
     override val vendorId: VendorId = VendorId("oppo")
     val sessions = mutableListOf<FakeSession>()
@@ -805,12 +871,14 @@ private class FakeProvider(
         vendorId,
         confidence,
         listOf("test"),
-        listOf(TransportKind.CLASSIC_SPP),
+        preferredTransports(candidate),
     )
 
     override suspend fun createSession(context: DriverSessionContext): HeadphoneSession {
         val failure = connectFailures?.getOrNull(sessions.size) ?: connectFailure
-        val session = FakeSession(context.candidate, failure, openGate, closeGate).also(sessions::add)
+        val candidate = context.candidate
+        val transport = preferredTransports(candidate).first { it in candidate.availableTransports }
+        val session = FakeSession(candidate, transport, failure, openGate, closeGate).also(sessions::add)
         creationGate?.await()
         return session
     }
@@ -818,6 +886,7 @@ private class FakeProvider(
 
 private class FakeSession(
     private val candidate: DeviceCandidate,
+    private val transport: TransportKind,
     private val connectFailure: DisconnectCause?,
     private val openGate: CompletableDeferred<Unit>?,
     private val closeGate: CompletableDeferred<Unit>?,
@@ -850,7 +919,7 @@ private class FakeSession(
         connectCount++
         openGate?.await()
         _connection.value = if (connectFailure == null) {
-            SessionState.Ready(candidate.identity.id, 1, TransportKind.CLASSIC_SPP)
+            SessionState.Ready(candidate.identity.id, 1, transport)
         } else {
             SessionState.Failed(
                 candidate.identity.id,
@@ -902,11 +971,11 @@ private class FakeSession(
     }
 
     fun emitReady() {
-        _connection.value = SessionState.Ready(candidate.identity.id, 1, TransportKind.CLASSIC_SPP)
+        _connection.value = SessionState.Ready(candidate.identity.id, 1, transport)
     }
 
     fun emitOpening() {
-        _connection.value = SessionState.TransportConnecting(candidate.identity.id, 1, TransportKind.CLASSIC_SPP)
+        _connection.value = SessionState.TransportConnecting(candidate.identity.id, 1, transport)
     }
 
     fun emitState(value: HeadphoneState) {

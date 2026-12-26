@@ -48,6 +48,8 @@ import moe.chenxy.headphones.core.transport.TransportFailure
 import moe.chenxy.headphones.core.transport.TransportSpec
 import moe.chenxy.headphones.core.transport.TransportState
 import moe.chenxy.headphones.core.transport.TransportWriteResult
+import moe.chenxy.headphones.engine.DriverRegistry
+import moe.chenxy.headphones.engine.HeadphoneSessionManager
 import moe.chenxy.headphones.protocol.sony.frame.TandemCodec
 import moe.chenxy.headphones.protocol.sony.frame.TandemDecodeResult
 import moe.chenxy.headphones.protocol.sony.frame.TandemFrame
@@ -223,6 +225,41 @@ class SonySessionTest {
             moe.chenxy.headphones.protocol.sony.session.DetectionBasis.BONDED_SERVICE_VALIDATION,
             route?.detectionBasis,
         )
+    }
+
+    @Test
+    fun `LinkBuds S Classic auto-connects and exposes read-only controls`() = runBlocking {
+        val transport = writableSony(TransportKind.CLASSIC_SPP)
+        val candidate = candidate().copy(displayName = "LinkBuds S")
+        val factory = object : TransportFactory {
+            override suspend fun create(device: DeviceIdentity, spec: TransportSpec): ByteTransport {
+                assertEquals(TransportSpec.Spp(SonyProfile.SONY_SPP_V2_UUID, secure = true), spec)
+                return transport
+            }
+        }
+        val manager = HeadphoneSessionManager(DriverRegistry(listOf(SonyDriverProvider())), this)
+        try {
+            val generation = checkNotNull(manager.autoConnect(candidate, factory))
+            val ready = manager.snapshot.value
+            assertEquals(generation, ready?.generationId)
+            assertTrue(ready?.connection is SessionState.Ready)
+            val profile = checkNotNull(ready?.profile)
+            assertEquals(TransportKind.CLASSIC_SPP, profile.transport)
+            assertEquals(CompatibilityLevel.READ_ONLY, profile.compatibilityLevel)
+            assertTrue(profile.features.getValue(FeatureId.NOISE_CONTROL).canRead)
+            assertTrue(profile.features.getValue(FeatureId.EQUALIZER).canRead)
+            assertTrue(profile.features.values.none { it.canWrite })
+
+            val session = checkNotNull(manager.activeSession())
+            val writesBeforeControl = transport.commandWrites.size
+            assertFalse(session.execute(FeatureCommand.SetNoiseControl(NoiseControlMode.OFF)).succeeded)
+            assertFalse(session.execute(FeatureCommand.SetEqualizerPreset(
+                EqualizerPreset(SonyEqualizerFeature.SPEECH_ID),
+            )).succeeded)
+            assertEquals(writesBeforeControl, transport.commandWrites.size)
+        } finally {
+            manager.close()
+        }
     }
 
     @Test
@@ -1041,7 +1078,8 @@ class SonySessionTest {
     @Test
     fun `Sony SET owns the primary SPP or GATT lane until EQ readback completes`() = runBlocking {
         for (kind in listOf(TransportKind.CLASSIC_SPP, TransportKind.BLE_GATT)) {
-            val transport = writableSony(kind)
+            val model = if (kind == TransportKind.BLE_GATT) "LinkBuds S" else "Sony V2 test headset"
+            val transport = writableSony(kind, model = model)
             val session = writableSession(transport)
             session.connect()
             transport.commandWrites.clear()
@@ -1561,10 +1599,12 @@ class SonySessionTest {
         kind: TransportKind = TransportKind.BLE_GATT,
         notifyOnSet: Boolean = true,
         autoPlay: Boolean = false,
+        model: String = "LinkBuds S",
     ) = FakeSonyTransport(
         kind = kind,
-        model = "LinkBuds S",
+        model = model,
         firmware = "4.2.1",
+        equalizerSupported = true,
         supportFunctions = if (autoPlay) intArrayOf(0x17FF, 0x20FF, 0xA20C) else intArrayOf(0x17FF, 0x20FF),
         notifyOnSet = notifyOnSet,
     )

@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
@@ -53,6 +54,7 @@ import moe.chenxy.headphones.core.operation.RequestId
 import moe.chenxy.headphones.core.session.DisconnectCause
 import moe.chenxy.headphones.core.session.SessionState
 import moe.chenxy.headphones.engine.DriverRegistry
+import moe.chenxy.headphones.transport.android.AndroidAudioProfileConnections
 import org.hyperpods.connect.config.ConfigManager
 import org.hyperpods.connect.hook.registerNotificationAncTapReceiver
 import org.hyperpods.connect.pods.HeadphoneSessionCoordinator
@@ -176,6 +178,7 @@ class Slice2cIpcTest {
         // Use the real session manager without starting unrelated host broadcast and presentation collectors.
         initialized.set(true)
         ReflectionHelpers.setField(host, "context", app)
+        ReflectionHelpers.setField(host, "audioProfiles", AndroidAudioProfileConnections(app))
         val registry = ReflectionHelpers.getField<DriverRegistry>(host, "registry")
         val device = selectionDevice()
         val prefs = app.getSharedPreferences("anc-lifecycle", Context.MODE_PRIVATE)
@@ -224,6 +227,58 @@ class Slice2cIpcTest {
             assertEquals(1, second.receivers.values.count { it.hasAction(NotificationActionContract.ACTION_CYCLE_ANC) })
         } finally {
             coordinator.disconnectedPod(activeContext, device)
+            registry.unregister(provider.vendorId)
+            initialized.set(false)
+        }
+    }
+
+    @Test
+    fun `same device LE Audio profile event replaces Classic and a Classic event can switch back`() {
+        val host = BluetoothProcessRuntimeHost
+        val coordinator = HeadphoneSessionCoordinator
+        val lifecycle = ReflectionHelpers.getField<CoroutineScope>(coordinator, "lifecycleScope").coroutineContext
+        val initialized = ReflectionHelpers.getField<AtomicBoolean>(host, "initialized")
+        // Drive admission and presentation explicitly using the real manager.
+        initialized.set(true)
+        ReflectionHelpers.setField(host, "context", app)
+        val registry = ReflectionHelpers.getField<DriverRegistry>(host, "registry")
+        val device = selectionDevice()
+        shadowOf(device).setBondState(BluetoothDevice.BOND_BONDED)
+        shadowOf(device).setType(BluetoothDevice.DEVICE_TYPE_DUAL)
+        val id = DeviceId.fromAddress(device.address)
+        val provider = AncTestDriver(id, LinkedBlockingQueue())
+        registry.register(provider)
+        val context = ReceiverContext()
+        val prefs = app.getSharedPreferences("transport-lifecycle", Context.MODE_PRIVATE)
+
+        fun awaitReady(transport: TransportKind) = runBlocking {
+            withTimeout(5_000) {
+                host.snapshot.filterNotNull().first {
+                    it.deviceId == id && it.profile?.vendorId == provider.vendorId &&
+                        it.connection is SessionState.Ready && it.connection.transport == transport
+                }
+            }
+        }.also(coordinator::onEngineSnapshot)
+
+        try {
+            coordinator.connectPodAutomatically(context, device, prefs)
+            val classic = awaitReady(TransportKind.CLASSIC_SPP)
+            assertTrue(coordinator.isCurrentDevice(device))
+
+            coordinator.connectPodFromProfile(context, device, prefs, profileGroupId = 7)
+            val gatt = awaitReady(TransportKind.BLE_GATT)
+            assertEquals(classic.generationId + 1, gatt.generationId)
+
+            coordinator.connectPodFromProfile(context, device, prefs, profileGroupId = 7)
+            assertEquals(gatt.generationId, host.snapshot.value?.generationId)
+
+            coordinator.connectPodAutomatically(context, device, prefs)
+            assertEquals(gatt.generationId + 1, awaitReady(TransportKind.CLASSIC_SPP).generationId)
+        } finally {
+            coordinator.disconnectedPod(context, device)
+            runBlocking { host.disconnect(DisconnectCause.REQUESTED) }
+            lifecycle.cancelChildren()
+            shadowOf(Looper.getMainLooper()).idle()
             registry.unregister(provider.vendorId)
             initialized.set(false)
         }
@@ -582,14 +637,15 @@ class Slice2cIpcTest {
         private val dispatches: LinkedBlockingQueue<NoiseControlMode>,
     ) : HeadphoneDriverProvider {
         override val vendorId = VendorId("test-anc")
-        private val transport = TransportKind.CLASSIC_SPP
 
         override fun inspect(candidate: DeviceCandidate): DetectionEvidence? =
             if (candidate.identity.id == device) {
-                DetectionEvidence(vendorId, DetectionConfidence.TRANSPORT_EVIDENCE, listOf("test"), listOf(transport))
+                DetectionEvidence(vendorId, DetectionConfidence.TRANSPORT_EVIDENCE, listOf("test"),
+                    candidate.availableTransports.toList())
             } else null
 
         override suspend fun createSession(context: DriverSessionContext) = object : HeadphoneSession {
+            private val transport = context.candidate.availableTransports.first()
             override val connection = MutableStateFlow<SessionState>(SessionState.Idle(device, 1))
             override val profile = MutableStateFlow(DeviceProfile(
                 context.candidate.identity, vendorId, null, null, DeviceTopology.HEADBAND, transport,

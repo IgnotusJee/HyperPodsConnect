@@ -44,6 +44,7 @@ enum class FailureCategory {
 sealed interface SessionState {
     val deviceId: DeviceId
     val generationId: Long
+    val transport: TransportKind? get() = null
 
     data class Idle(
         override val deviceId: DeviceId,
@@ -58,31 +59,31 @@ sealed interface SessionState {
     data class TransportConnecting(
         override val deviceId: DeviceId,
         override val generationId: Long,
-        val transport: TransportKind,
+        override val transport: TransportKind,
     ) : SessionState
 
     data class ProtocolHandshaking(
         override val deviceId: DeviceId,
         override val generationId: Long,
-        val transport: TransportKind,
+        override val transport: TransportKind,
     ) : SessionState
 
     data class LoadingCapabilities(
         override val deviceId: DeviceId,
         override val generationId: Long,
-        val transport: TransportKind,
+        override val transport: TransportKind,
     ) : SessionState
 
     data class SynchronizingState(
         override val deviceId: DeviceId,
         override val generationId: Long,
-        val transport: TransportKind,
+        override val transport: TransportKind,
     ) : SessionState
 
     data class Ready(
         override val deviceId: DeviceId,
         override val generationId: Long,
-        val transport: TransportKind,
+        override val transport: TransportKind,
     ) : SessionState
 
     data class Reconnecting(

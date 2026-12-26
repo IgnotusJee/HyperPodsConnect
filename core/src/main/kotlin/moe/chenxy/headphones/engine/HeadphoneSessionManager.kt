@@ -117,8 +117,11 @@ class HeadphoneSessionManager(
                 return null
             }
             lastSelection = selection
+            val currentTransport = current?.transport
             if (current != null && current.deviceId == deviceId &&
                 current.match.provider.vendorId == match.provider.vendorId &&
+                currentTransport != null && currentTransport in candidate.availableTransports &&
+                currentTransport in match.evidence.preferredTransports &&
                 current.session?.connection?.value !is SessionState.Failed &&
                 _snapshot.value?.connection !is SessionState.Failed
             ) {
@@ -423,6 +426,8 @@ class HeadphoneSessionManager(
         val attempt: Int,
     ) {
         val deviceId get() = candidate.identity.id
+        val transport get() = session?.connection?.value?.transport
+            ?: match.evidence.preferredTransports.firstOrNull { it in candidate.availableTransports }
         lateinit var opening: Job
         var session: HeadphoneSession? = null
         var retiredCause: DisconnectCause = DisconnectCause.SUPERSEDED

@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.launch
 import moe.chenxy.headphones.core.device.DeviceId
+import moe.chenxy.headphones.core.device.TransportKind
 import moe.chenxy.headphones.core.feature.BatteryComponent
 import moe.chenxy.headphones.core.feature.BatteryState
 import moe.chenxy.headphones.core.feature.FeatureId
@@ -183,7 +184,10 @@ object HeadphoneSessionCoordinator : HeadphonePresentationEffects {
     ) {
         mPrefs = prefs
         ConfigManager.refreshFromPrefs(mPrefs)
-        if (profileConnected && isCurrentProfileDevice(device, profileGroupId)) {
+        if (profileConnected && isCurrentProfileDevice(device, profileGroupId) &&
+            (!isCurrentDevice(device) ||
+                BluetoothProcessRuntimeHost.snapshot.value?.connection?.transport == TransportKind.BLE_GATT)
+        ) {
             if (!BluetoothProcessRuntimeHost.canConnectFromProfile(prefs, device)) return
             if (!isCurrentDevice(device)) {
                 // A previous build may have published a focus notification for another
