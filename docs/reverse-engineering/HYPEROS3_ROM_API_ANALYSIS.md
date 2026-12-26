@@ -1,4 +1,4 @@
-# HyperOS 3 ROM API 逆向基线（2026-08-04）
+# [Historical / HyperOS 3 Baseline] HyperOS 3 ROM API 逆向基线（2026-08-04）
 
 ## 设备与样本
 
