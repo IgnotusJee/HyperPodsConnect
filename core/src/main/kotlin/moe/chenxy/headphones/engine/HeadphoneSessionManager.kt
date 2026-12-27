@@ -374,7 +374,10 @@ class HeadphoneSessionManager(
 
     private fun setConnection(owner: Owner, value: SessionState): Job? {
         if (owner.retry != null && value is SessionState.Failed) return null
-        update(owner) { it.copy(connection = value.withGeneration(owner.generation)) }
+        update(owner) { current ->
+            val withState = owner.session?.let { withSessionState(current, it) } ?: current
+            withState.copy(connection = value.withGeneration(owner.generation))
+        }
         if (value !is SessionState.Failed) return null
         val nextAttempt = owner.attempt + 1
         val wait = reconnectPolicy.delayMillis(nextAttempt, value.cause) ?: return null
@@ -397,12 +400,14 @@ class HeadphoneSessionManager(
     }
 
     private fun updateState(owner: Owner, session: HeadphoneSession) {
-        update(owner) { current ->
-            val profile = session.profile.value
-            val state = session.state.value
-            val extensions = ExtensionPayloadLimits.fitSnapshotValues(profile?.extensions.orEmpty(), state.extensions)
-            current.copy(profile = profile, state = if (extensions === state.extensions) state else state.copy(extensions = extensions))
-        }
+        update(owner) { current -> withSessionState(current, session) }
+    }
+
+    private fun withSessionState(current: HeadphoneSnapshot, session: HeadphoneSession): HeadphoneSnapshot {
+        val profile = session.profile.value
+        val state = session.state.value
+        val extensions = ExtensionPayloadLimits.fitSnapshotValues(profile?.extensions.orEmpty(), state.extensions)
+        return current.copy(profile = profile, state = if (extensions === state.extensions) state else state.copy(extensions = extensions))
     }
 
     private fun update(owner: Owner, transform: (HeadphoneSnapshot) -> HeadphoneSnapshot) {

@@ -218,6 +218,37 @@ class HeadphoneSessionManagerTest {
     }
 
     @Test
+    fun `connect returns with the ready profile and state before collectors catch up`() = runTest {
+        val openGate = CompletableDeferred<Unit>()
+        val provider = FakeProvider(openGate = openGate)
+        val manager = manager(provider)
+        val candidate = candidate("11:22:33:44:55:66")
+        val detected = extensionProfile(candidate, emptySet()).copy(compatibilityLevel = CompatibilityLevel.DETECTED)
+        val verified = detected.copy(compatibilityLevel = CompatibilityLevel.READ_ONLY)
+        val state = HeadphoneState(batteries = mapOf(BatteryComponent.LEFT to BatteryState(88, false)))
+
+        val atReturn = async {
+            manager.connect(candidate, unusedFactory)
+            checkNotNull(manager.snapshot.value)
+        }
+        runCurrent()
+        val session = provider.sessions.single()
+        session.emitProfile(detected)
+        runCurrent()
+        assertEquals(detected, manager.snapshot.value?.profile)
+
+        session.beforeReady = {
+            session.emitProfile(verified)
+            session.emitState(state)
+        }
+        openGate.complete(Unit)
+        val snapshot = atReturn.await()
+        assertTrue(snapshot.connection is SessionState.Ready)
+        assertEquals(verified, snapshot.profile)
+        assertEquals(state, snapshot.state)
+    }
+
+    @Test
     fun `explicit connect still accepts name hint`() = runTest {
         val provider = FakeProvider(confidence = DetectionConfidence.HINT)
         val manager = manager(provider)
@@ -902,6 +933,7 @@ private class FakeSession(
     private val _operations = MutableSharedFlow<OperationEvent>(extraBufferCapacity = 8)
     override val operations: Flow<OperationEvent> = _operations.asSharedFlow()
     var connectCount = 0
+    var beforeReady: (() -> Unit)? = null
     var disconnectCount = 0
     var executeCount = 0
     var refreshCount = 0
@@ -919,6 +951,7 @@ private class FakeSession(
         connectCount++
         openGate?.await()
         _connection.value = if (connectFailure == null) {
+            beforeReady?.invoke()
             SessionState.Ready(candidate.identity.id, 1, transport)
         } else {
             SessionState.Failed(
