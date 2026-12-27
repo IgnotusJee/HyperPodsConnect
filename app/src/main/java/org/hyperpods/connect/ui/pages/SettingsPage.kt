@@ -13,11 +13,15 @@ import androidx.compose.runtime.Composable
 import org.hyperpods.connect.ui.MainTabsState
 import org.hyperpods.connect.ui.MainTabsActions
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.hyperpods.connect.R
 import org.hyperpods.connect.config.ConfigManager
 import org.hyperpods.connect.profile.DeviceProfileRepository
@@ -38,6 +42,7 @@ internal fun SettingsPage(
 ) {
     val context = LocalContext.current
     val resources = LocalResources.current
+    val coroutineScope = rememberCoroutineScope()
     val profileRepository = remember(context) {
         DeviceProfileRepository(
             context.getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE),
@@ -47,39 +52,45 @@ internal fun SettingsPage(
         ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val result = runCatching {
-            context.contentResolver.openOutputStream(uri, "wt").use { output ->
-                requireNotNull(output) { "Unable to open export destination" }
-                output.writer(Charsets.UTF_8).use {
-                    it.write(profileRepository.exportArchive())
+        coroutineScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val archive = profileRepository.exportArchive()
+                    val output = requireNotNull(context.contentResolver.openOutputStream(uri, "wt")) {
+                        "Unable to open export destination"
+                    }
+                    output.writer(Charsets.UTF_8).use { it.write(archive) }
                 }
             }
+            Toast.makeText(
+                context,
+                if (result.isSuccess) R.string.profile_exported else R.string.profile_archive_failed,
+                Toast.LENGTH_SHORT,
+            ).show()
         }
-        Toast.makeText(
-            context,
-            if (result.isSuccess) R.string.profile_exported else R.string.profile_archive_failed,
-            Toast.LENGTH_SHORT,
-        ).show()
     }
     val importProfiles = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val result = runCatching {
-            val value = context.contentResolver.openInputStream(uri).use { input ->
-                requireNotNull(input) { "Unable to open compatibility archive" }
-                input.reader(Charsets.UTF_8).use { it.readText() }
+        coroutineScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val input = requireNotNull(context.contentResolver.openInputStream(uri)) {
+                        "Unable to open compatibility archive"
+                    }
+                    profileRepository.importArchive(input).archive.profiles.size
+                }
             }
-            profileRepository.importArchive(value).archive.profiles.size
+            Toast.makeText(
+                context,
+                result.fold(
+                    onSuccess = { resources.getString(R.string.profile_imported, it) },
+                    onFailure = { resources.getString(R.string.profile_archive_failed) },
+                ),
+                Toast.LENGTH_SHORT,
+            ).show()
         }
-        Toast.makeText(
-            context,
-            result.fold(
-                onSuccess = { resources.getString(R.string.profile_imported, it) },
-                onFailure = { resources.getString(R.string.profile_archive_failed) },
-            ),
-            Toast.LENGTH_SHORT,
-        ).show()
     }
     val languageOptions = listOf(
         stringResource(R.string.language_system),

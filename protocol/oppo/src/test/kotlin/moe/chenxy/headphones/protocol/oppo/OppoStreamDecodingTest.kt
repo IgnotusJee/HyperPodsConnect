@@ -138,14 +138,59 @@ class OppoStreamDecodingTest {
     }
 
     @Test
+    fun `outer length must agree with the supplied frame and inner length`() {
+        val full = OppoMessageCodec.encode(0x1234, payload = byteArrayOf(1, 2, 3))
+        assertNull(OppoMessageCodec.decode(full + byteArrayOf(0)))
+        assertNull(OppoMessageCodec.decode(full.copyOf().apply { this[1]-- }))
+        assertNull(OppoMessageCodec.decode(full.copyOf().apply { this[1]++ }))
+        assertNull(OppoMessageCodec.decode(full.copyOf(full.size - 1).apply { this[1]++ }))
+
+        // A complete outer frame can still carry a truncated inner payload.
+        val truncated = full.copyOf(full.size - 1).apply { this[1]-- }
+        val message = requireNotNull(OppoMessageCodec.decode(truncated))
+        assertArrayEquals(byteArrayOf(1, 2), message.payload)
+        assertTrue(!message.isComplete)
+    }
+
+    @Test
+    fun `unterminated and oversized varints are rejected before the next frame`() {
+        val unterminated = OppoFixtures.hex("AA 80 80")
+        val oversized = OppoFixtures.hex("AA 80 80 80 01 00 00 06 01 F0 00 00")
+        val good = OppoMessageCodec.encode(OppoCommand.QUERY_EQ)
+
+        assertNull(OppoMessageCodec.decode(unterminated))
+        assertNull(OppoMessageCodec.decode(oversized))
+        assertArrayEquals(good, OppoFrameStreamDecoder().feed(oversized + good).single())
+    }
+
+    @Test
+    fun `trailing inner bytes drop only the malformed frame between valid frames`() {
+        val first = OppoMessageCodec.encode(0x1234, 0x56, ByteArray(200))
+        val last = OppoMessageCodec.encode(OppoCommand.QUERY_EQ)
+        val surplus = (first + byteArrayOf(7)).apply { this[1]++ }
+        val bytes = first + surplus + last
+
+        for (split in 0..bytes.size) {
+            val decoder = OppoFrameStreamDecoder()
+            val messages = OppoMessageCodec.decodeStream(decoder, bytes.copyOfRange(0, split)) +
+                OppoMessageCodec.decodeStream(decoder, bytes.copyOfRange(split, bytes.size))
+            assertEquals("split at $split", listOf(0x1234, OppoCommand.QUERY_EQ), messages.map { it.command })
+            assertTrue(messages.all { it.isComplete })
+            assertEquals(0, decoder.pendingByteCount())
+        }
+    }
+
+    @Test
     fun `encode and decode round trip including a multi byte varint`() {
-        val payload = ByteArray(200) { (it and 0xFF).toByte() }
+        for (size in listOf(200, 16_384 - 7)) {
+            val payload = ByteArray(size) { (it and 0xFF).toByte() }
 
-        val message = OppoMessageCodec.decode(OppoMessageCodec.encode(0x1234, 0x56, payload))!!
+            val message = OppoMessageCodec.decode(OppoMessageCodec.encode(0x1234, 0x56, payload))!!
 
-        assertEquals(0x1234, message.command)
-        assertEquals(0x56, message.sequence)
-        assertArrayEquals(payload, message.payload)
-        assertTrue(message.isComplete)
+            assertEquals(0x1234, message.command)
+            assertEquals(0x56, message.sequence)
+            assertArrayEquals(payload, message.payload)
+            assertTrue(message.isComplete)
+        }
     }
 }

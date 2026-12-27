@@ -1,5 +1,7 @@
 package moe.chenxy.headphones.transport.android
 
+import java.util.concurrent.CountDownLatch
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -72,6 +74,44 @@ class SppTransportTest {
     }
 
     @Test
+    fun `a paused retired reader cannot publish bytes after reopen`() = runBlocking {
+        val oldSocket = FakeSppSocket()
+        val replacement = FakeSppSocket()
+        val sockets = ArrayDeque(listOf(oldSocket, replacement))
+        val transport = SppTransport(socketFactory = { sockets.removeFirst() })
+        val oldReaderPaused = CompletableDeferred<Unit>()
+        val releaseOldReader = CountDownLatch(1)
+        transport.beforeIncomingPublish = {
+            oldReaderPaused.complete(Unit)
+            releaseOldReader.await()
+        }
+
+        transport.open()
+        try {
+            oldSocket.deliver(byteArrayOf(1))
+            withTimeout(5_000) { oldReaderPaused.await() }
+
+            val closing = async(Dispatchers.Default) { transport.close() }
+            assertTrue("close did not reach the old socket", oldSocket.awaitClosed())
+            assertFalse(closing.isCompleted)
+            withTimeout(5_000) { transport.open() }
+            assertEquals(TransportState.Open, transport.state.value)
+
+            val firstChunk = async(start = CoroutineStart.UNDISPATCHED) {
+                transport.incoming.first()
+            }
+            releaseOldReader.countDown()
+            withTimeout(5_000) { closing.await() }
+            // The old reader has finished. Any stale emission would precede this chunk.
+            replacement.deliver(byteArrayOf(2))
+            assertArrayEquals(byteArrayOf(2), withTimeout(5_000) { firstChunk.await() })
+        } finally {
+            releaseOldReader.countDown()
+            transport.close()
+        }
+    }
+
+    @Test
     fun `connect failure surfaces as a failed state and never opens`() = runBlocking {
         val socket = FakeSppSocket(FakeSppSocket.ConnectBehaviour.Throw("no route"))
         val transport = transport(socket)
@@ -128,6 +168,59 @@ class SppTransportTest {
         assertEquals(0, socket.activeConnects.get())
         assertFalse(transport.isReaderActive())
         assertFalse(transport.isWriteActive())
+    }
+
+    @Test
+    fun `close cancels and joins a blocked connect without publishing a failure`() = runBlocking {
+        val socket = FakeSppSocket(FakeSppSocket.ConnectBehaviour.BlockForever)
+        val transport = transport(socket, connectTimeoutMillis = 10_000L)
+        val opening = async(Dispatchers.Default) { transport.open() }
+        assertTrue("connect did not start", socket.awaitConnectStarted())
+
+        withTimeout(5_000) { transport.close() }
+        withTimeout(5_000) { opening.await() }
+
+        assertEquals(TransportState.Closed, transport.state.value)
+        assertEquals(1, socket.closeCount.get())
+        assertEquals(0, socket.activeConnects.get())
+        assertEquals(0, socket.readCount.get())
+    }
+
+    @Test
+    fun `late connect results cannot change the closed or replacement generation`() = runBlocking {
+        for (error in listOf(null, "late failure")) {
+            for (reopen in listOf(false, true)) {
+                val retired = FakeSppSocket(FakeSppSocket.ConnectBehaviour.CompleteAfterClose(error))
+                val replacement = FakeSppSocket()
+                val sockets = ArrayDeque(listOf(retired, replacement))
+                val transport = SppTransport(socketFactory = { sockets.removeFirst() })
+                val opening = async(Dispatchers.Default) { transport.open() }
+                try {
+                    assertTrue("connect did not start", retired.awaitConnectStarted())
+                    val closing = async(Dispatchers.Default) { transport.close() }
+                    assertTrue("close did not reach the socket", retired.awaitClosed())
+                    assertEquals(TransportState.Closed, transport.state.value)
+                    assertEquals(1, retired.activeConnects.get())
+                    assertFalse(closing.isCompleted)
+
+                    if (reopen) withTimeout(5_000) { transport.open() }
+                    retired.finishLateConnect()
+                    withTimeout(5_000) {
+                        opening.await()
+                        closing.await()
+                    }
+
+                    assertEquals(0, retired.activeConnects.get())
+                    assertEquals(0, retired.readCount.get())
+                    assertEquals(1, retired.closeCount.get())
+                    assertEquals(if (reopen) TransportState.Open else TransportState.Closed, transport.state.value)
+                    if (reopen) assertEquals(TransportWriteResult.Written, transport.write(byteArrayOf(1)))
+                } finally {
+                    retired.finishLateConnect()
+                    transport.close()
+                }
+            }
+        }
     }
 
     @Test
@@ -258,20 +351,29 @@ class SppTransportTest {
 
     @Test
     fun `twenty connect and disconnect cycles leave nothing running`() = runBlocking {
-        // Mirrors the acceptance criterion for the real device.
+        val sockets = ArrayDeque(List(20) {
+            FakeSppSocket(writeBehaviour = FakeSppSocket.WriteBehaviour.BlockForever)
+        })
+        val transport = SppTransport(socketFactory = { sockets.removeFirst() }, writeTimeoutMillis = 10_000L)
         repeat(20) { cycle ->
-            val socket = FakeSppSocket()
-            val transport = transport(socket)
+            val socket = sockets.first()
 
             transport.open()
             assertTrue("cycle $cycle failed to open", transport.state.value is TransportState.Open)
+            assertTrue("cycle $cycle reader did not start", socket.awaitReadStarted())
 
-            transport.write(byteArrayOf(cycle.toByte()))
+            val writing = async(Dispatchers.Default) { runCatching { transport.write(byteArrayOf(cycle.toByte())) } }
+            assertTrue("cycle $cycle write did not start", socket.awaitWriteStarted())
             transport.close()
+            withTimeout(5_000) { writing.await() }
 
             assertEquals("cycle $cycle", TransportState.Closed, transport.state.value)
-            assertFalse("cycle $cycle leaked a reader", transport.isReaderActive())
-            assertTrue("cycle $cycle did not close its socket", socket.closeCount.get() >= 1)
+            assertEquals("cycle $cycle leaked a connect", 0, socket.activeConnects.get())
+            assertEquals("cycle $cycle leaked a reader", 0, socket.activeReads.get())
+            assertEquals("cycle $cycle leaked a writer", 0, socket.activeWrites.get())
+            assertFalse(transport.isReaderActive())
+            assertFalse(transport.isWriteActive())
+            assertEquals(1, socket.closeCount.get())
         }
     }
 

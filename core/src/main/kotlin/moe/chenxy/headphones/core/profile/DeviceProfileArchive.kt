@@ -4,9 +4,8 @@ import java.security.MessageDigest
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import moe.chenxy.headphones.core.device.DeviceId
 import moe.chenxy.headphones.core.device.DeviceIdentity
 import moe.chenxy.headphones.core.device.TransportKind
@@ -56,7 +55,7 @@ data class ArchivedDeviceProfile(
     val commandTable: String? = null,
     val features: List<ArchivedFeatureCapability> = emptyList(),
     val compatibilityLevel: String,
-    val compatibilityFingerprint: String,
+    val compatibilityFingerprint: String = "",
     val lastConnectedAtEpochMillis: Long,
     /** Presentation resources are opaque to :core and interpreted by the app. */
     val uiResources: Map<String, String> = emptyMap(),
@@ -83,8 +82,8 @@ data class ArchivedDeviceProfile(
         val hasLegacyBass = features.any { feature ->
             feature.equalizerCurveSpec?.bands.orEmpty().any { it.kind == "CLEAR_BASS" }
         }
-        if (!hasLegacyBass && compatibilityFingerprint.isNotBlank()) return this
         val profile = if (compatibilityFingerprint.isBlank()) toDomain() else toDeviceProfile()
+        if (!hasLegacyBass && compatibilityFingerprint.isNotBlank()) return this
         return from(profile, lastConnectedAtEpochMillis, historicalAddresses, uiResources, userOverrides)
     }
 
@@ -258,22 +257,31 @@ object DeviceProfileArchiveCodec {
     fun decode(value: String): ProfileArchiveImport {
         val root = runCatching { json.parseToJsonElement(value).jsonObject }
             .getOrElse { throw SerializationException("Invalid profile archive JSON", it) }
-        val sourceVersion = root["schemaVersion"]?.jsonPrimitive?.intOrNull ?: 0
-        require(sourceVersion <= DeviceProfileArchive.CURRENT_SCHEMA_VERSION) {
-            "Profile archive schema $sourceVersion is newer than supported schema " +
+        val sourceVersion = root["schemaVersion"]?.let { version ->
+            val literal = (version as? JsonPrimitive)?.takeUnless { it.isString }?.content
+            requireNotNull(literal?.toIntOrNull()?.takeIf { it.toString() == literal }) {
+                "Profile archive schema must be an integer"
+            }
+        } ?: 0
+        require(sourceVersion in 0..DeviceProfileArchive.CURRENT_SCHEMA_VERSION) {
+            "Profile archive schema $sourceVersion is outside supported versions 0 through " +
                 DeviceProfileArchive.CURRENT_SCHEMA_VERSION
         }
         val decoded = json.decodeFromString(LegacyCompatibleArchive.serializer(), value)
-        val profiles = decoded.profiles.map { profile ->
+        val profiles = mutableMapOf<String, ArchivedDeviceProfile>()
+        decoded.profiles.forEach { profile ->
             require(sourceVersion == 0 || profile.compatibilityFingerprint.isNotBlank()) {
                 "Missing compatibility fingerprint for ${profile.deviceId}"
             }
-            profile.normalized()
+            val previous = profiles.putIfAbsent(profile.deviceId, profile)
+            require(previous == null || previous == profile) {
+                "Conflicting archive profiles for ${profile.deviceId}"
+            }
         }
         return ProfileArchiveImport(
             archive = DeviceProfileArchive(
                 exportedAtEpochMillis = decoded.exportedAtEpochMillis,
-                profiles = profiles.distinctBy { it.deviceId },
+                profiles = profiles.values.map(ArchivedDeviceProfile::normalized),
             ),
             migratedFromSchemaVersion = sourceVersion.takeIf {
                 it != DeviceProfileArchive.CURRENT_SCHEMA_VERSION

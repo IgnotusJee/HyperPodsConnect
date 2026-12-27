@@ -492,6 +492,52 @@ class OppoSessionTest {
     }
 
     @Test
+    fun `malformed ACKs and readbacks cannot advance a write or change confirmed state`() = runBlocking {
+        for (malformedAck in listOf(true, false)) {
+            val transport = FakeOppoTransport()
+            val session = session(transport)
+            try {
+                session.connect()
+                transport.requests.clear()
+                val malformedNotification = OppoMessageCodec.encode(
+                    OppoCommand.NOTIFICATION_EVENT,
+                    payload = byteArrayOf(3, 1, 1, 2),
+                ).withSurplusByte()
+                transport.intercept = { request ->
+                    if (request.command == if (malformedAck) OppoCommand.SET_ANC else OppoCommand.QUERY_ANC) {
+                        val payload = if (malformedAck) byteArrayOf(0) else byteArrayOf(0, 1, 1, 2)
+                        val response = OppoMessageCodec.encode(
+                            OppoCommand.responseOf(request.command), request.sequence, payload,
+                        ).withSurplusByte()
+                        transport.emitFrames(response + malformedNotification)
+                        // A valid report sent after both malformed frames proves the reader processed the chunk.
+                        transport.emitNotification(byteArrayOf(1, 1, 1, 77))
+                        true
+                    } else {
+                        false
+                    }
+                }
+
+                val result = session.execute(FeatureCommand.SetNoiseControl(NoiseControlMode.NOISE_CANCELLATION))
+
+                assertEquals(OperationPhase.TIMED_OUT, result.phase)
+                val expectedRequests = if (malformedAck) listOf(OppoCommand.SET_ANC)
+                    else listOf(OppoCommand.SET_ANC, OppoCommand.QUERY_ANC)
+                assertEquals(expectedRequests, transport.requests.map { it.command })
+                val state = withTimeout(2_000) {
+                    session.state.first { it.batteries.values.any { battery -> battery.level == 77 } }
+                }
+                assertEquals(NoiseControlMode.OFF, state.noiseControl.confirmed)
+                assertNull(state.noiseControl.pending)
+            } finally {
+                session.disconnect()
+            }
+        }
+    }
+
+    private fun ByteArray.withSurplusByte(): ByteArray = (this + byteArrayOf(0)).apply { this[1]++ }
+
+    @Test
     fun `trace overflow does not block a write or disconnect and invalidates queued work`() = runBlocking {
         for (blockedCollector in listOf(false, true)) {
             val transport = FakeOppoTransport(confirmAncWrites = true)
@@ -807,7 +853,7 @@ private class FakeOppoTransport(
     }
 
     suspend fun emitNotification(payload: ByteArray) {
-        _incoming.emit(
+        emitFrames(
             OppoMessageCodec.encode(
                 OppoCommand.NOTIFICATION_EVENT,
                 sequence = 0,
@@ -815,6 +861,8 @@ private class FakeOppoTransport(
             ),
         )
     }
+
+    suspend fun emitFrames(bytes: ByteArray) = _incoming.emit(bytes)
 
     fun customEqResponse(): ByteArray {
         if (!customEqPresent) return byteArrayOf(0, 0)

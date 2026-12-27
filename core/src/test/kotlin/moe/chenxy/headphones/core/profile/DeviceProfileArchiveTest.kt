@@ -59,7 +59,9 @@ class DeviceProfileArchiveTest {
         val legacyJson = DeviceProfileArchiveCodec.encode(
             DeviceProfileArchive(exportedAtEpochMillis = 456, profiles = listOf(current)),
         ).replace("  \"schemaVersion\": 1,\n", "")
-            .replace(current.compatibilityFingerprint, "")
+            .replace("      \"compatibilityFingerprint\": \"${current.compatibilityFingerprint}\",\n", "")
+
+        assertTrue(!legacyJson.contains("compatibilityFingerprint"))
 
         val imported = DeviceProfileArchiveCodec.decode(legacyJson)
 
@@ -129,11 +131,45 @@ class DeviceProfileArchiveTest {
         }
     }
 
-    @Test(expected = IllegalArgumentException::class)
-    fun `future schema is rejected`() {
-        DeviceProfileArchiveCodec.decode(
-            """{"schemaVersion":99,"exportedAtEpochMillis":0,"profiles":[]}""",
+    @Test
+    fun `malformed negative and future schemas are rejected`() {
+        for (version in listOf("null", "true", "{}", "[]", "\"0\"", "0.0", "1e0", "2147483648", "-1", "99")) {
+            assertThrows("schema $version", IllegalArgumentException::class.java) {
+                DeviceProfileArchiveCodec.decode("""{"schemaVersion":$version,"profiles":[]}""")
+            }
+        }
+    }
+
+    @Test
+    fun `identical duplicates deduplicate but conflicting device records are rejected`() {
+        val profile = ArchivedDeviceProfile.from(profile(), 123)
+        val archive = DeviceProfileArchive(exportedAtEpochMillis = 456, profiles = listOf(profile, profile))
+        assertEquals(listOf(profile), DeviceProfileArchiveCodec.decode(DeviceProfileArchiveCodec.encode(archive)).archive.profiles)
+
+        val conflicting = archive.copy(profiles = listOf(profile, profile.copy(userOverrides = mapOf("mode" to "off"))))
+        assertThrows(IllegalArgumentException::class.java) {
+            DeviceProfileArchiveCodec.decode(DeviceProfileArchiveCodec.encode(conflicting))
+        }
+    }
+
+    @Test
+    fun `decode rejects invalid enums and invalid or missing fingerprints`() {
+        val profile = ArchivedDeviceProfile.from(profile(), 123)
+        val invalid = listOf(
+            profile.copy(topology = "WRONG"),
+            profile.copy(transport = "WRONG"),
+            profile.copy(compatibilityLevel = "WRONG"),
+            profile.copy(features = profile.features.map { it.copy(evidence = "WRONG") }),
+            profile.copy(compatibilityFingerprint = "0".repeat(64)),
+            profile.copy(compatibilityFingerprint = ""),
         )
+        for (candidate in invalid) {
+            assertThrows(IllegalArgumentException::class.java) {
+                DeviceProfileArchiveCodec.decode(
+                    DeviceProfileArchiveCodec.encode(DeviceProfileArchive(exportedAtEpochMillis = 456, profiles = listOf(candidate))),
+                )
+            }
+        }
     }
 
     private fun profile() = DeviceProfile(

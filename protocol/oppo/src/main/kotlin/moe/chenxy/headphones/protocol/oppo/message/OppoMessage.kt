@@ -74,7 +74,7 @@ data class OppoMessage(
 
     val requestCommand: Int get() = OppoCommand.requestOf(command)
 
-    /** False when the frame promised more payload than it carried. */
+    /** False for a decoded diagnostic packet with a truncated payload. */
     val isComplete: Boolean get() = declaredPayloadLength == payload.size
 
     /**

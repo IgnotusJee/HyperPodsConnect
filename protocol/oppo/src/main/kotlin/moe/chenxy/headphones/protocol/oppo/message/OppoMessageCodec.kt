@@ -63,10 +63,11 @@ object OppoMessageCodec {
         for (index in 1 until minOf(frame.size, MAX_VARINT_BYTES + 1)) {
             val current = frame[index].toInt() and 0xFF
             encodedLength = encodedLength or ((current and 0x7F) shl shift)
-            varintSize = index
-            if ((current and 0x80) == 0) break
+            if ((current and 0x80) == 0) {
+                varintSize = index
+                break
+            }
             shift += 7
-            if (index == MAX_VARINT_BYTES) return null
         }
         if (varintSize == 0) return null
 
@@ -79,8 +80,15 @@ object OppoMessageCodec {
         val declared = (frame[innerAt + 3].toInt() and 0xFF) or ((frame[innerAt + 4].toInt() and 0xFF) shl 8)
 
         val payloadAt = innerAt + INNER_HEADER_SIZE
-        val available = (frame.size - payloadAt).coerceAtLeast(0)
-        val payload = frame.copyOfRange(payloadAt, payloadAt + minOf(declared, available))
+        val available = frame.size - payloadAt
+        val actualLength = frame.size - controlAt
+        if (encodedLength < actualLength || available > declared) return null
+        // A short frame can still provide diagnostic payload bytes. It must
+        // match the inner length's expectation before we treat it as truncated.
+        if (encodedLength > actualLength && encodedLength != CONTROL_SIZE + INNER_HEADER_SIZE + declared) {
+            return null
+        }
+        val payload = frame.copyOfRange(payloadAt, frame.size)
 
         return OppoMessage(
             command = command,

@@ -48,6 +48,51 @@ class TandemCodecTest {
     }
 
     @Test
+    fun `a start marker after an interrupted escape recovers at every split`() {
+        val expected = TandemFrame(0x0C, 1, byteArrayOf(0x3C, 0x3D, 0x3E))
+        val bytes = byteArrayOf(0x3E, 0x3D) + TandemCodec.encode(expected)
+
+        for (split in 0..bytes.size) {
+            val decoder = TandemStreamDecoder()
+            val results = decoder.feed(bytes.copyOfRange(0, split)) +
+                decoder.feed(bytes.copyOfRange(split, bytes.size))
+
+            assertEquals("split at $split", 2, results.size)
+            assertTrue(results[0] is TandemDecodeResult.Rejected)
+            assertEquals(TandemDecodeResult.Frame(expected), results[1])
+        }
+    }
+
+    @Test
+    fun `malformed escapes and oversized bodies do not consume following frames`() {
+        val expected = TandemFrame(0x0C, 1, byteArrayOf(0x3E))
+        val encoded = TandemCodec.encode(expected)
+        val decoder = TandemStreamDecoder(maxBodyLength = 8)
+
+        val results = decoder.feed(
+            byteArrayOf(0x3E, 0x3D, 0x10, 0x3E) + ByteArray(9) + encoded + encoded,
+        )
+
+        assertEquals(4, results.size)
+        assertTrue(results[0] is TandemDecodeResult.Rejected)
+        assertTrue(results[1] is TandemDecodeResult.Rejected)
+        assertEquals(listOf(TandemDecodeResult.Frame(expected), TandemDecodeResult.Frame(expected)), results.drop(2))
+    }
+
+    @Test
+    fun `reset drops an unfinished frame and escape state`() {
+        val expected = TandemFrame(0x0C, 1, byteArrayOf(0x3E))
+        val encoded = TandemCodec.encode(expected)
+        val decoder = TandemStreamDecoder()
+        val escape = encoded.indexOf(0x3D.toByte())
+
+        assertTrue(decoder.feed(encoded.copyOfRange(0, escape + 1)).isEmpty())
+        decoder.reset()
+        assertTrue(decoder.feed(encoded.copyOfRange(escape + 1, encoded.size)).isEmpty())
+        assertEquals(TandemDecodeResult.Frame(expected), decoder.feed(encoded).single())
+    }
+
+    @Test
     fun `rejects bad checksum without producing a frame`() {
         val corrupted = "3E0C000000000200000F3C".hex()
         val result = TandemStreamDecoder().feed(corrupted).single()

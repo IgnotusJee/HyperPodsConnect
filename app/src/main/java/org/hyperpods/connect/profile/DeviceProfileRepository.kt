@@ -1,6 +1,7 @@
 package org.hyperpods.connect.profile
 
 import android.content.SharedPreferences
+import java.io.InputStream
 import moe.chenxy.headphones.core.device.DeviceId
 import moe.chenxy.headphones.core.device.DeviceIdentity
 import moe.chenxy.headphones.core.device.TransportKind
@@ -24,7 +25,7 @@ import org.hyperpods.connect.ipc.HeadphoneSnapshotPayload
 class DeviceProfileRepository(private val prefs: SharedPreferences) {
     fun profiles(): List<ArchivedDeviceProfile> = readArchive().profiles
 
-    fun upsert(profile: ArchivedDeviceProfile): List<ArchivedDeviceProfile> {
+    fun upsert(profile: ArchivedDeviceProfile): List<ArchivedDeviceProfile> = synchronized(mutationLock) {
         profile.toDeviceProfile() // Validate enums and the compatibility fingerprint.
         val current = profiles()
         val previous = current.firstOrNull { it.deviceId == profile.deviceId }
@@ -39,7 +40,7 @@ class DeviceProfileRepository(private val prefs: SharedPreferences) {
                 previous?.lastConnectedAtEpochMillis ?: 0,
             ),
         )
-        return save(listOf(merged) + current.filterNot { it.deviceId == merged.deviceId })
+        save(listOf(merged) + current.filterNot { it.deviceId == merged.deviceId })
     }
 
     fun acceptSnapshot(snapshot: HeadphoneSnapshotPayload): Boolean {
@@ -57,8 +58,20 @@ class DeviceProfileRepository(private val prefs: SharedPreferences) {
         )
 
     fun importArchive(value: String): ProfileArchiveImport {
-        val imported = DeviceProfileArchiveCodec.decode(value)
-        imported.archive.profiles.forEach { it.toDeviceProfile() }
+        require(value.length <= MAX_IMPORT_BYTES && value.toByteArray(Charsets.UTF_8).size <= MAX_IMPORT_BYTES) {
+            "Profile archive exceeds $MAX_IMPORT_BYTES bytes"
+        }
+        return mergeImport(DeviceProfileArchiveCodec.decode(value))
+    }
+
+    /** Reads and closes the document before validating or persisting it. */
+    fun importArchive(input: InputStream): ProfileArchiveImport {
+        val bytes = input.use { it.readNBytes(MAX_IMPORT_BYTES + 1) }
+        require(bytes.size <= MAX_IMPORT_BYTES) { "Profile archive exceeds $MAX_IMPORT_BYTES bytes" }
+        return mergeImport(DeviceProfileArchiveCodec.decode(bytes.toString(Charsets.UTF_8)))
+    }
+
+    private fun mergeImport(imported: ProfileArchiveImport): ProfileArchiveImport = synchronized(mutationLock) {
         val byId = profiles().associateBy { it.deviceId }.toMutableMap()
         imported.archive.profiles.forEach { candidate ->
             val existing = byId[candidate.deviceId]
@@ -78,7 +91,7 @@ class DeviceProfileRepository(private val prefs: SharedPreferences) {
             }
         }
         save(byId.values.sortedByDescending { it.lastConnectedAtEpochMillis })
-        return imported
+        imported
     }
 
     private fun readArchive(): DeviceProfileArchive {
@@ -102,16 +115,22 @@ class DeviceProfileRepository(private val prefs: SharedPreferences) {
             exportedAtEpochMillis = System.currentTimeMillis(),
             profiles = normalized,
         )
-        check(
-            prefs.edit()
-                .putString(PREF_KEY_ARCHIVE, DeviceProfileArchiveCodec.encode(archive))
-                .commit(),
-        ) { "Unable to persist device profiles" }
+        val previous = prefs.getString(PREF_KEY_ARCHIVE, null)
+        val saved = prefs.edit()
+            .putString(PREF_KEY_ARCHIVE, DeviceProfileArchiveCodec.encode(archive))
+            .commit()
+        if (!saved) {
+            // A failed disk commit can still change the in-memory value.
+            prefs.edit().putString(PREF_KEY_ARCHIVE, previous).commit()
+            error("Unable to persist device profiles")
+        }
         return normalized
     }
 
     companion object {
         const val PREF_KEY_ARCHIVE = "device_profile_archive_v1"
+        internal const val MAX_IMPORT_BYTES = 512 * 1024
+        private val mutationLock = Any()
     }
 }
 

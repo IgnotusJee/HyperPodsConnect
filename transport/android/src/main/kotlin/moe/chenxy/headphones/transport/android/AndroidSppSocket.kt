@@ -22,6 +22,7 @@ class AndroidSppSocket(
 ) : SppSocket {
 
     private val lock = Any()
+    private var closed = false
     private var socket: BluetoothSocket? = null
     private var inputStream: InputStream? = null
     private var outputStream: OutputStream? = null
@@ -34,16 +35,16 @@ class AndroidSppSocket(
         } else {
             device.createInsecureRfcommSocketToServiceRecord(serviceUuid)
         }
-        synchronized(lock) {
-            socket = created
-        }
         try {
+            synchronized(lock) {
+                if (closed) throw IOException("socket closed while connecting")
+                socket = created
+            }
             created.connect()
             val connectedInput = created.inputStream
             val connectedOutput = created.outputStream
             synchronized(lock) {
                 if (socket !== created) {
-                    created.close()
                     throw IOException("socket closed while connecting")
                 }
                 inputStream = connectedInput
@@ -86,6 +87,7 @@ class AndroidSppSocket(
         // Deliberately swallowing: close is called on the failure path and from
         // cancellation, where an exception would mask the real cause.
         val active = synchronized(lock) {
+            closed = true
             val current = socket
             socket = null
             inputStream = null

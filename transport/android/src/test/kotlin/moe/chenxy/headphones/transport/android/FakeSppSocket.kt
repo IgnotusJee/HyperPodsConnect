@@ -24,6 +24,8 @@ class FakeSppSocket(
         data class Throw(val message: String) : ConnectBehaviour
         /** Blocks until the socket is closed, standing in for an unreachable peer. */
         data object BlockForever : ConnectBehaviour
+        /** Delivers a late platform result after close and an explicit test signal. */
+        data class CompleteAfterClose(val error: String? = null) : ConnectBehaviour
     }
 
     sealed interface WriteBehaviour {
@@ -36,11 +38,15 @@ class FakeSppSocket(
     private val closed = AtomicBoolean(false)
     private val unblock = CountDownLatch(1)
     private val connectStarted = CountDownLatch(1)
+    private val finishConnect = CountDownLatch(1)
+    private val readStarted = CountDownLatch(1)
     private val writeStarted = CountDownLatch(1)
 
     val writes = mutableListOf<ByteArray>()
     val closeCount = AtomicInteger(0)
     val activeConnects = AtomicInteger(0)
+    val activeReads = AtomicInteger(0)
+    val readCount = AtomicInteger(0)
     val activeWrites = AtomicInteger(0)
 
     @Volatile
@@ -63,11 +69,22 @@ class FakeSppSocket(
             is ConnectBehaviour.Throw -> throw IOException(connectBehaviour.message)
             ConnectBehaviour.BlockForever -> {
                 // Mirrors a real blocking connect: only close() gets us out.
-                connectStarted.countDown()
                 activeConnects.incrementAndGet()
+                connectStarted.countDown()
                 try {
                     unblock.await()
                     throw IOException("socket closed while connecting")
+                } finally {
+                    activeConnects.decrementAndGet()
+                }
+            }
+            is ConnectBehaviour.CompleteAfterClose -> {
+                activeConnects.incrementAndGet()
+                connectStarted.countDown()
+                try {
+                    unblock.await()
+                    finishConnect.await()
+                    connectBehaviour.error?.let { throw IOException(it) }
                 } finally {
                     activeConnects.decrementAndGet()
                 }
@@ -76,12 +93,19 @@ class FakeSppSocket(
     }
 
     override fun read(buffer: ByteArray): Int {
-        while (true) {
-            if (closed.get()) throw IOException("socket closed")
-            val next = inbound.poll(50, TimeUnit.MILLISECONDS) ?: continue
-            if (next.isEmpty()) return -1
-            next.copyInto(buffer)
-            return next.size
+        readCount.incrementAndGet()
+        activeReads.incrementAndGet()
+        readStarted.countDown()
+        try {
+            while (true) {
+                if (closed.get()) throw IOException("socket closed")
+                val next = inbound.poll(50, TimeUnit.MILLISECONDS) ?: continue
+                if (next.isEmpty()) return -1
+                next.copyInto(buffer)
+                return next.size
+            }
+        } finally {
+            activeReads.decrementAndGet()
         }
     }
 
@@ -91,8 +115,8 @@ class FakeSppSocket(
             WriteBehaviour.Succeed -> synchronized(writes) { writes += bytes }
             is WriteBehaviour.Throw -> throw IOException(writeBehaviour.message)
             WriteBehaviour.BlockForever -> {
-                writeStarted.countDown()
                 activeWrites.incrementAndGet()
+                writeStarted.countDown()
                 try {
                     unblock.await()
                     if (closed.get()) throw IOException("socket closed while writing")
@@ -114,6 +138,13 @@ class FakeSppSocket(
 
     fun awaitConnectStarted(timeoutMillis: Long = 2_000): Boolean =
         connectStarted.await(timeoutMillis, TimeUnit.MILLISECONDS)
+
+    fun awaitClosed(timeoutMillis: Long = 2_000): Boolean = unblock.await(timeoutMillis, TimeUnit.MILLISECONDS)
+
+    fun finishLateConnect() = finishConnect.countDown()
+
+    fun awaitReadStarted(timeoutMillis: Long = 2_000): Boolean =
+        readStarted.await(timeoutMillis, TimeUnit.MILLISECONDS)
 
     fun awaitWriteStarted(timeoutMillis: Long = 2_000): Boolean =
         writeStarted.await(timeoutMillis, TimeUnit.MILLISECONDS)

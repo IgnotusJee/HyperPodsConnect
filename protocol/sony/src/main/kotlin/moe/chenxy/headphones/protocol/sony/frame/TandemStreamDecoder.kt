@@ -30,7 +30,7 @@ class TandemStreamDecoder(
                     -> value + 0x10
                     else -> {
                         results += TandemDecodeResult.Rejected("invalid escape 0x${value.toString(16)}")
-                        reset()
+                        if (value == TandemCodec.SOF) startFrame() else reset()
                         return@forEach
                     }
                 }

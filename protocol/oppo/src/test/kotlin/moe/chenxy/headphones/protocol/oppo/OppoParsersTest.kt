@@ -215,6 +215,17 @@ class OppoParsersTest {
     }
 
     @Test
+    fun `surplus inner bytes cannot become a battery report`() {
+        val frame = OppoMessageCodec.encode(
+            OppoCommand.responseOf(OppoCommand.QUERY_BATTERY),
+            payload = OppoFixtures.hex("00 02 01 64 02 64"),
+        )
+        val surplus = (frame + byteArrayOf(0)).apply { this[1]++ }
+
+        assertNull(OppoMessageCodec.decode(surplus)?.let(OppoBatteryParser::parse))
+    }
+
+    @Test
     fun `a failed status is never decoded as a value`() {
         val failed = OppoMessageCodec.decode(
             OppoMessageCodec.encode(
