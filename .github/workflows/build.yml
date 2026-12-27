@@ -8,22 +8,27 @@ on:
     branches: [ "master", "main" ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build:
+  validate:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    outputs:
+      apk: ${{ steps.prepare.outputs.apk }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
+          java-version: '22'
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -55,54 +60,97 @@ jobs:
             :transport:android:compileDebugAndroidTestKotlin \
             :app:compileDebugAndroidTestKotlin \
             :app:assembleDebug \
-            :app:assembleRelease
+            :app:assembleRelease \
+            :app:verifyDebugPackaging \
+            :app:verifyReleasePackaging
 
-      - name: Sign release APK
-        id: sign
-        env:
-          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+      - name: Prepare validation APK
+        id: prepare
+        shell: bash
         run: |
-          set -e
-          UNSIGNED_APK=$(find app/build/outputs/apk/release -maxdepth 2 -name '*.apk' | head -1)
-          if [ -z "$UNSIGNED_APK" ]; then
-            echo "No release APK found." >&2
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*.apk)
+          if (( ${#apks[@]} != 1 )); then
+            echo "Expected one release APK, found ${#apks[@]}." >&2
             exit 1
           fi
 
           VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts || echo "unversioned")
-          OUT_NAME="OppoPods-${VERSION_NAME}-release.apk"
-
-          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
-
-          if [ -n "$SIGNING_KEY" ]; then
-            echo "$SIGNING_KEY" | base64 -d > /tmp/keystore.jks
-            "${BUILD_TOOLS}zipalign" -f 4 "$UNSIGNED_APK" "./$OUT_NAME"
-            "${BUILD_TOOLS}apksigner" sign \
-              --ks /tmp/keystore.jks \
-              --ks-key-alias "${{ secrets.ALIAS }}" \
-              --ks-pass "pass:${{ secrets.KEYSTORE_PASSWORD }}" \
-              --key-pass "pass:${{ secrets.KEY_PASSWORD }}" \
-              "./$OUT_NAME"
-            rm /tmp/keystore.jks
-            echo "signed=true" >> "$GITHUB_OUTPUT"
-          else
-            # No signing key: upload the gradle-produced APK as-is (may be unsigned)
-            cp "$UNSIGNED_APK" "./$OUT_NAME"
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-          fi
+          OUT_NAME="OppoPods-${VERSION_NAME}-validation.apk"
+          cp "${apks[0]}" "$OUT_NAME"
           echo "apk=$OUT_NAME" >> "$GITHUB_OUTPUT"
 
-      # Non-zipped artifact upload — GitHub Actions 2026-02 feature
-      - name: Upload Release APK
+      - name: Upload validation APK
+        id: upload
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.sign.outputs.apk }}
-          path: ./${{ steps.sign.outputs.apk }}
+          path: ${{ steps.prepare.outputs.apk }}
+          archive: false
+          if-no-files-found: error
+
+  publish:
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '22'
+
+      - name: Download validated APK
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.validate.outputs.artifact-id }}
+
+      - name: Sign release APK
+        id: sign
+        shell: bash
+        env:
+          VALIDATED_APK: ${{ needs.validate.outputs.apk }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          KEY_ALIAS: ${{ secrets.ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [[ -z "$SIGNING_KEY" ]]; then
+            echo "Signing key unavailable. The Gradle-built APK is available from validation."
+            exit 0
+          fi
+
+          : "${KEY_ALIAS:?Missing signing key alias}"
+          : "${KEYSTORE_PASSWORD:?Missing keystore password}"
+          : "${KEY_PASSWORD:?Missing signing key password}"
+          KEYSTORE=$(mktemp "$RUNNER_TEMP/oppopods-keystore.XXXXXX")
+          trap 'rm -f -- "$KEYSTORE"' EXIT
+          printf '%s' "$SIGNING_KEY" | base64 -d > "$KEYSTORE"
+          unset SIGNING_KEY
+
+          BUILD_TOOLS=$(printf '%s\n' "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)
+          OUT_NAME="${VALIDATED_APK%-validation.apk}-release.apk"
+          "${BUILD_TOOLS}zipalign" -f 4 "$VALIDATED_APK" "$OUT_NAME"
+          "${BUILD_TOOLS}apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            "$OUT_NAME"
+          "${BUILD_TOOLS}apksigner" verify "$OUT_NAME"
+          echo "apk=$OUT_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed release APK
+        if: ${{ steps.sign.outputs.apk != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.sign.outputs.apk }}
           archive: false
           if-no-files-found: error
 
       - name: Create GitHub Release
-        if: ${{ startsWith(github.ref, 'refs/tags/') && steps.sign.outputs.signed == 'true' }}
+        if: ${{ steps.sign.outputs.apk != '' }}
         uses: ncipollo/release-action@v1
         with:
           token: ${{ github.token }}

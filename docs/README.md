@@ -25,15 +25,22 @@
 
 ## HyperOS 4 真机验收
 
-目标为 Xiaomi 13 Pro（nuwa / 2210132C）、Android 17（API 37）、HyperOS **OS4.0.2.0.XMBCNXM**（2026-12-26 实测模块版本 `2.0.7 (15)`，基线 `f5e7051`；未实测场景仍诚实标为 **PENDING**）。
+实测设备为 Xiaomi 13 Pro（nuwa / 2210132C），运行 Android 17（API 37）和 HyperOS **OS4.0.2.0.XMBCNXM**，模块版本 `2.0.7 (15)`。下表按实测基线明确区分 **`d43efc7`**（Track 2，APK SHA-256 `0b0d4b461ebbeaa991313a8fb30d372b329f6d8d418655b3f04dd796cd606c27`）与 **`f5e7051` / `098db22`**（Track 1 前实测）。
 
 | 验收项 | 真机通过条件与当前实测结果 | 状态 |
 | --- | --- | --- |
-| Phase 1 · LSPosed 作用域 | 已通过 `installDebug` 完整安装并定向重启 4 个作用域核对新 PID：`com.xiaomi.bluetooth`（`bluetooth-binder` / `official-island`）、`com.android.settings`（`settings-headset`）、`com.milink.service:core`（`milink-core` / `milink-spatial`）、`com.milink.service:ui`（`milink-ui`）共 6 组契约全部 **`ACTIVE`**；`com.android.bluetooth` 缺少小米扩展符号的组按预期安全降级 `DISABLED`。 | **PASS** |
-| Phase 1–2 · Air5s / WH-1000XM4 / LinkBuds S | **OPPO Enco Air5s**（`163.163.102` / `CLASSIC_SPP`）达成 `Ready` / `CONTROLLED`（100/100/50% 电量、固件、ANC/EQ 读取正常）；**Sony LinkBuds S**（`4.3.1` / `CLASSIC_SPP`）在 A2DP 连接后零手动操作即自动建链达成 `Ready` / `READ_ONLY`（85/90/98% 电量、固件与只读能力读取正常，0 次 5s GATT 超时）。**待补**：LinkBuds S LE Audio (`BLE_GATT`)、WH-1000XM4 (`CLASSIC_SPP`) 及各受管耳机在 HyperOS 4 上的可逆写入回读与还原。 | **PARTIAL** |
-| Phase 1 · MiLink / Settings / 岛 / 弹窗 | Air5s 与 LinkBuds S 的 MiLink 详卡、Settings 详情页（UID `1000`）电量与控件渲染均正常且零反射异常；`PodImageProvider` 准确拒绝非法 Shell 调用（`SecurityException`）；Air5s 官方岛桥接已投递至 `com.xiaomi.bluetooth`（未佩戴返回 `Not wearing headset`）。**待补**：Settings（UID `1000`）经 `PodImageProvider` 成功读取缓存图片（LinkBuds S 官方图下载遇设备网络 `SSLHandshakeException`）、空间音频写入实测、超级岛佩戴弹窗及模块连接弹窗矩阵。 | **PARTIAL** |
-| Phase 1–2 · 所有权与原生回退 | 小米原生 **Air4 SE** 蓝牙重启自动回连、Settings/MiLink 原生电量与 `getHeadsetPropertyBlock` 全部走原路径零劫持；Air5s 与 LinkBuds S 会话隔离无 `GENERATION_INVALIDATED` 跨设备串台。**待补**：双受管耳机热切换竞态与普通蓝牙设备负向回归。 | **PARTIAL** |
-| Phase 2 · 跨进程恢复 | Air5s（4ms）与 LinkBuds S（77ms）前后台切换均快速通过 V3 缓存快照恢复，连续 77–84 秒前台静置零 30s 硬件轮询；分别在 Air4 SE、Air5s 与 LinkBuds S 连接期间单独重启 `com.milink.service:core`，新 PID 均立即恢复 `ACTIVE` 并重投影当前快照，期间 `com.android.bluetooth` PID 与蓝牙链路保持不中断。**待补**：蓝牙宿主重启冷恢复与断线超时命令对账实测。 | **PARTIAL** |
+| LSPosed 作用域 | （`d43efc7`）定向重启后，4 个作用域进程均以新 PID 运行，6 组契约全部为 `ACTIVE`。覆盖 `com.xiaomi.bluetooth`（`bluetooth-binder` / `official-island`）、`com.android.settings`（`settings-headset`）、`com.milink.service:core`（`milink-core` / `milink-spatial`）和 `com.milink.service:ui`（`milink-ui`）。 | **PASS** |
+| Air5s · 建链与低延迟可逆写入 | （`d43efc7`）OPPO Enco Air5s（`163.163.102` / `CLASSIC_SPP`）达成 `Ready` / `CONTROLLED`。游戏模式（`LOW_LATENCY`）完成 `Off → On → Off`，蓝牙宿主回包和稳定后的 UI 均确认状态变化及恢复原值。logcat 未逐字打印 `READ_BACK_CONFIRMED`。未佩戴时点击 ANC 后仍为 `Off`，佩戴后的 ANC 写入仍待验证。 | **PASS**（限低延迟写入） |
+| LinkBuds S · Classic SPP 只读 | （`d43efc7`）Sony LinkBuds S（`4.3.1` / `CLASSIC_SPP`）达成 `Ready` / `READ_ONLY`，点击只读控件触发零写入。 | **PASS** |
+| 其余链路与可逆写入 | LinkBuds S LE Audio（`BLE_GATT`）、WH-1000XM4（`CLASSIC_SPP`），以及佩戴状态下 ANC、EQ 和空间音频的写入、回读和还原矩阵。 | **PENDING** |
+| Settings · `PodImageProvider` 双向访问控制 | 未授权 Shell 调用被拒绝并返回 `SecurityException`（`098db22`）。（`d43efc7`）`com.android.settings`（UID `1000`）成功读取并渲染 `128×128` 自定义位图，记录到 `Settings hero replaced`，该次合法访问未触发 `SecurityException`；随后通过 App UI 清除自定义图片，Settings 恢复默认图片。 | **PASS** |
+| MiLink 卡片 | Air5s（`d43efc7`）和 LinkBuds S（`f5e7051`）卡片正确渲染，未观察到反射异常。 | **PASS** |
+| 官方图片、岛与弹窗 | 官方 CDN 图片下载受设备 TLS `SSLHandshakeException` 阻塞（`f5e7051`）。佩戴时的官方岛显示与弹窗矩阵待验证。 | **PENDING** |
+| 所有权与切换隔离 | 小米 Air4 SE 原生路径未受干预（`098db22`）；（`d43efc7`）双受管设备从 Sony LinkBuds S（gen 1）切换至 OPPO Enco Air5s（gen 2），未见 Sony 状态、固件信息或 `GENERATION_INVALIDATED` 串入 OPPO 会话。 | **PASS** |
+| 普通蓝牙设备负向回归 | 普通非小米、非受管蓝牙设备。 | **PENDING** |
+| App 前后台与 MiLink 重启恢复 | （`098db22` / `f5e7051`）App 前后台快照恢复用时 4–77 ms，在 77–84 秒观测窗内均未出现 30 秒硬件轮询；重启 `com.milink.service:core` 后，新 PID 恢复 `ACTIVE` 并重新投影当前快照，蓝牙进程与音频链路不中断。 | **PASS** |
+| 蓝牙宿主重启恢复 | （`d43efc7`）`com.android.bluetooth` PID 从 `19217` 变为 `23945` 后，会话自动恢复为 `Ready`。日志未明确记录 `hostInstanceId` 切换和旧控制失效窗口，两项均为 **PENDING**。 | **PARTIAL** |
+| 断线超时命令对账 | 断线超时后待处理命令的对账仍待真机验证。 | **PENDING** |
 
 ROM 用户可见问题需记录复现路径、前后真机结果及原生设备负向回归，再更新状态。
 

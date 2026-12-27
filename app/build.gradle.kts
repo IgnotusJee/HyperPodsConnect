@@ -172,13 +172,27 @@ androidComponents.onVariants { variant ->
             })
 
             val apk = apks.get().asFile.listFiles().orEmpty().single { it.extension == "apk" }
-            ZipFile(apk).use { zip ->
-                val scope = checkNotNull(zip.getEntry("META-INF/xposed/scope.list")) { "Missing LSPosed scope" }
-                val targets = zip.getInputStream(scope).bufferedReader().use { it.readLines() }
-                    .map(String::trim).filter(String::isNotEmpty).toSet()
-                check(targets == setOf(
+            val expectedMetadata = mapOf(
+                "META-INF/xposed/java_init.list" to listOf("org.hyperpods.connect.hook.HookEntry"),
+                "META-INF/xposed/module.prop" to listOf("minApiVersion=101", "staticScope=true", "targetApiVersion=101"),
+                "META-INF/xposed/scope.list" to listOf(
                     "com.android.bluetooth", "com.android.settings", "com.milink.service", "com.xiaomi.bluetooth",
-                )) { "Unexpected LSPosed scope in ${apk.name}: $targets" }
+                ),
+            )
+            ZipFile(apk).use { zip ->
+                val metadata = zip.entries().asSequence()
+                    .filter { !it.isDirectory && it.name.startsWith("META-INF/xposed/") }
+                    .groupBy { it.name }
+                for ((path, expectedLines) in expectedMetadata) {
+                    val entries = metadata[path].orEmpty()
+                    check(entries.size == 1) {
+                        "Expected one $path in ${apk.name}, found ${entries.size}"
+                    }
+                    val lines = zip.getInputStream(entries.single()).bufferedReader().use { it.readLines() }
+                    check(lines.sorted() == expectedLines.sorted()) { "Unexpected contents for $path in ${apk.name}: $lines" }
+                }
+                val unexpected = metadata.keys - expectedMetadata.keys
+                check(unexpected.isEmpty()) { "Unexpected LSPosed metadata in ${apk.name}: $unexpected" }
             }
         }
     }
